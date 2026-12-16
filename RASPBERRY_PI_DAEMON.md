@@ -2,50 +2,13 @@
 
 This guide explains how to run Simple CamIO in headless mode as a system daemon on Raspberry Pi or other Linux systems.
 
-## Important: Headless Audio Setup
+## Headless audio
 
-When running without X11 (no display server), Pyglet audio needs special configuration. Choose one of these methods:
-
-### Method 1: Using xvfb (Virtual Display - Recommended)
-
-Install xvfb (X virtual framebuffer):
-```bash
-sudo apt-get update
-sudo apt-get install -y xvfb
-```
-
-Run with xvfb:
-```bash
-xvfb-run python simple_camio.py --headless
-```
-
-### Method 2: Set DISPLAY Environment Variable
-
-If you have X11 running or PulseAudio configured:
-```bash
-export DISPLAY=:0
-python simple_camio.py --headless
-```
-
-### Method 3: Use PulseAudio (Best for Production)
-
-Ensure PulseAudio is running:
-```bash
-# Install PulseAudio if not present
-sudo apt-get install -y pulseaudio
-
-# Start PulseAudio for your user
-pulseaudio --start
-
-# Verify it's running
-pulseaudio --check && echo "PulseAudio is running"
-```
-
-Then run with DISPLAY set:
-```bash
-export DISPLAY=:0
-python simple_camio.py --headless
-```
+Without a reachable display CamIO uses pygame from `requirements.txt`.
+Check that the service user can access the sound device. The supplied
+systemd unit runs pyglet via `xvfb-run` and requires `xvfb` for that
+command. To use pygame instead, use the direct Python command in the
+unit with no DISPLAY. Pass `--camera 0` or your actual camera index.
 
 ## Headless Mode
 
@@ -80,6 +43,59 @@ When running in headless mode:
 - Or send SIGTERM: `kill <pid>`
 - The application will perform graceful shutdown
 
+## Zone Narration Audio
+
+A fresh clone includes existing recordings but excludes generated WAVs
+and the Piper voice. Prepare all missing narration before taking the Pi
+offline. Once installed locally, synthesis needs no network connection.
+
+### Option 1 (recommended): copy the pre-generated audio
+
+Generate the narration on the machine used for development (see
+[docs/tts-setup.md](docs/tts-setup.md)), then copy just the generated
+directories over, preserving the `models/<Map>/...` structure:
+
+```bash
+# Run from the repository root, on the machine that generated the audio.
+# --relative (with the ./models prefix) recreates the models/<Map>/... path
+# under the destination instead of flattening it.
+rsync -av --relative ./models/*/Audio/tts ./models/*/Sound/tts \
+    pi@raspberrypi.local:/home/pi/simple_camio/
+```
+
+`rsync` reports "No such file or directory" for whichever glob does not
+match on your maps (e.g. a deployment with no `Sound/`-named map) - drop
+that half of the command rather than treating the message as a failure.
+`scp -r` works the same way per-directory if `rsync` is unavailable:
+
+```bash
+scp -r models/UkraineMap/Audio/tts pi@raspberrypi.local:/home/pi/simple_camio/models/UkraineMap/Audio/
+```
+
+With the audio in place, the Pi never needs `piper-tts` or the voice model
+at all: `ZoneAudioPlayer` finds every clip already generated and the runtime
+fallback never triggers.
+
+### Option 2: install Piper on the Pi as a safety net
+
+If you want the Pi to synthesize on its own for any clip that turns out
+missing (`TTSConfig.RUNTIME_FALLBACK`, on by default), install `piper-tts`
+and copy the voice model over as well - this needs the aarch64 wheel, so it
+only works on 64-bit Raspberry Pi OS (see docs/tts-setup.md):
+
+```bash
+uv pip install --python venv/bin/python -r requirements-tts.txt
+rsync -av models/tts_voices/ pi@raspberrypi.local:/home/pi/simple_camio/models/tts_voices/
+```
+
+Runtime synthesis starts in the background. Each clip stays unavailable
+until the audio worker loads it. Give the service user write access to
+the map audio directory if synthesis is enabled. Disable synthesis with
+`TTSConfig.RUNTIME_FALLBACK = False` for a read-only deployment. A Pi 4
+can take minutes to generate a full set. Check frame rate, temperature and
+wake latency under load. See [TTS setup](docs/tts-setup.md) for timeouts,
+shutdown and redistribution obligations.
+
 ## Running as a Systemd Service
 
 ### 1. Installation
@@ -89,7 +105,7 @@ First, ensure Simple CamIO is installed and working:
 ```bash
 # Clone the repository (if not already done)
 cd /home/pi
-git clone https://github.com/Coughlan-Lab/simple_camio.git
+git clone https://github.com/samaranin/simple_camio.git
 cd simple_camio
 
 # Create virtual environment
@@ -98,6 +114,9 @@ source venv/bin/activate
 
 # Install dependencies
 pip install -r requirements.txt
+
+# Get the zone narration audio onto the device - see "Zone Narration Audio"
+# above; requirements.txt alone does not include it or piper-tts
 
 # Test headless mode
 python simple_camio.py --headless
@@ -127,6 +146,18 @@ Group=myuser
 WorkingDirectory=/opt/simple_camio
 ExecStart=/opt/simple_camio/venv/bin/python /opt/simple_camio/simple_camio.py --headless --input1 /opt/simple_camio/models/UkraineMap/UkraineMap.json
 ```
+
+Settings such as resolution, camera backend, tap-data collection and log
+level can also be set with `CAMIO_*` environment variables instead of
+editing `ExecStart` - add them to the unit with `Environment=`:
+
+```ini
+Environment=CAMIO_RESOLUTION=640x480
+Environment=CAMIO_LOG_LEVEL=DEBUG
+```
+
+See the "Runtime overrides" table in the main README for the full list of
+flags and their `CAMIO_*` equivalents.
 
 ### 3. Install the Service
 

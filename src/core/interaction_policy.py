@@ -85,6 +85,8 @@ class InteractionPolicy2D:
         zone_idx = color_to_index(zone_color)
 
         # Update ring buffer
+        # The trailing mode can still name a distant zone after a jump.
+        self.current_zone = zone_idx if abs(position[2]) < self.Z_THRESHOLD else -1
         self.zone_filter[self.zone_filter_cnt] = zone_idx
         self.zone_filter_cnt = (self.zone_filter_cnt + 1) % self.ZONE_FILTER_SIZE
 

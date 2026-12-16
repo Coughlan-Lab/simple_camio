@@ -10,8 +10,10 @@ import queue
 import time
 import cv2 as cv
 import logging
-from src.config import WorkerConfig, SIFTConfig
+from src.config import WorkerConfig, SIFTConfig, CameraConfig
+from src.core.mirror import MirrorState
 from src.core.utils import normalize_gesture_location
+from src.core.tracking import TrackingSnapshot, Observation
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +107,7 @@ class AudioWorker(threading.Thread):
 
         while not self.stop_event.is_set():
             try:
+                self.camio_player.poll_narration()
                 # Wait for command with timeout to allow checking stop_event
                 command = self.command_queue.get(timeout=0.1)
                 self._execute_command(command)
@@ -211,6 +214,8 @@ class PoseWorker(threading.Thread):
         self.in_queue = in_queue
         self.lock = lock
         self.processing_scale = processing_scale
+        self.observation = None
+        self.previous_stamp = None
         self.latest = (None, None, None)  # (gesture_loc, status, annotated_image)
         self.running = True
         self.stop_event = stop_event
@@ -221,7 +226,18 @@ class PoseWorker(threading.Thread):
         """Main worker loop - processes frames from queue."""
         while self.running and (self.stop_event is None or not self.stop_event.is_set()):
             try:
-                frame, H = self.in_queue.get(timeout=WorkerConfig.QUEUE_TIMEOUT)
+                frame, H, *metadata = self.in_queue.get(timeout=WorkerConfig.QUEUE_TIMEOUT)
+                stamp = metadata[0] if metadata else None
+                if stamp:
+                    previous = self.previous_stamp
+                    if (stamp.context is None or not stamp.fresh(time.monotonic())
+                            or (previous and stamp.number <= previous.number)):
+                        continue
+                    reset = (not previous or previous.context != stamp.context
+                             or stamp.captured - previous.captured > 0.75)
+                    if hasattr(self.pose_detector, 'begin_frame'):
+                        self.pose_detector.begin_frame(stamp.captured, reset)
+                    self.previous_stamp = stamp
             except queue.Empty:
                 continue
 
@@ -240,6 +256,9 @@ class PoseWorker(threading.Thread):
             # Update latest results with thread-safe lock
             with self.lock:
                 self.latest = (gesture_loc, gesture_status, annotated)
+                if stamp:
+                    self.observation = Observation(
+                        stamp, *self.latest, getattr(self.pose_detector, 'selected_hand', None))
 
     def stop(self):
         """Signal the worker to stop and exit."""
@@ -257,7 +276,7 @@ class SIFTWorker(threading.Thread):
     allowing the main thread to focus on rendering and user interaction.
     """
 
-    def __init__(self, sift_detector, in_queue, lock, stop_event=None):
+    def __init__(self, sift_detector, in_queue, lock, stop_event=None, mirror=None):
         """
         Initialize the SIFT worker thread.
 
@@ -279,6 +298,16 @@ class SIFTWorker(threading.Thread):
         self._last_validation_ts = 0.0
         self.stop_event = stop_event
 
+        # Whether captured frames get flipped; the main loop applies it at
+        # capture, this worker settles it in auto mode. See src/core/mirror.py.
+        self.mirror = mirror if mirror is not None else MirrorState(CameraConfig.MIRROR)
+        self._last_mirror_check_ts = 0.0
+
+        # Snapshot of the detector's tracking state, for consumers on other
+        # threads. Read it only while holding self.lock.
+        self.snapshot = TrackingSnapshot()
+        self._generation = 0
+
         logger.info("Initialized SIFT worker")
 
     def run(self):
@@ -297,9 +326,14 @@ class SIFTWorker(threading.Thread):
                 continue
 
             try:
+                if isinstance(frame, tuple):
+                    frame, stamp = frame
+                    if stamp.flipped != bool(self.mirror.flip) or not stamp.fresh(time.monotonic()):
+                        continue
+                frame = self._settle_mirror(frame)
                 # If tracking is good and no force flag, do periodic validation
                 if (not self.sift_detector.requires_homography) and (not self.force_redetect):
-                    now = time.time()
+                    now = time.monotonic()
                     if now - self._last_validation_ts >= self.validate_interval:
                         self._last_validation_ts = now
                         # Thresholds default to SIFTConfig.VALIDATION_MIN_MATCHES
@@ -309,7 +343,10 @@ class SIFTWorker(threading.Thread):
                             # Mark stale and proceed to re-detection
                             self.sift_detector.requires_homography = True
                             self.sift_detector.last_rect_pts = None
+                            self.sift_detector.H = None
+                            self._publish()
                         else:
+                            self._publish()
                             continue
 
                 # Need to detect/re-detect homography
@@ -348,8 +385,43 @@ class SIFTWorker(threading.Thread):
                         if retval and H is not None:
                             break
 
+                self._publish()
+
             except Exception as e:
+                # _publish() is inside the try on purpose: a raise here used to
+                # escape run(), killing the daemon thread with no log while the
+                # main loop kept redrawing the last snapshot forever.
                 logger.error(f"SIFT worker error: {e}")
+
+    def _settle_mirror(self, frame):
+        """
+        In auto mode, until decided: compare map matches in the frame as
+        captured and flipped (at most once a second, it costs two SIFT passes).
+        Frames queued before the decision arrive unflipped, so a frame is
+        flipped here if the decision says it should have been.
+        """
+        if self.mirror.decided:
+            return frame
+        now = time.monotonic()
+        if now - self._last_mirror_check_ts < WorkerConfig.MIRROR_CHECK_INTERVAL:
+            return frame
+        self._last_mirror_check_ts = now
+        flipped = cv.flip(frame, 1)
+        try:
+            plain_n = self.sift_detector.count_good_matches(frame)
+            flipped_n = self.sift_detector.count_good_matches(flipped)
+        except Exception as e:  # never let the mirror check block map detection
+            logger.warning(f"Mirror check failed: {e}")
+            return frame
+        logger.debug(f"Mirror check: as captured {plain_n}, flipped {flipped_n}")
+        if self.mirror.decide(plain_n, flipped_n) and self.mirror.flip:
+            detector = self.sift_detector
+            detector.H = detector.last_rect_pts = None
+            detector.requires_homography = True
+            self.force_redetect = True
+            self._publish()
+            return flipped
+        return frame
 
     def _prepare_detection_attempts(self, frame):
         """
@@ -377,6 +449,38 @@ class SIFTWorker(threading.Thread):
             logger.debug(f"Blur preprocessing failed: {e}")
 
         return attempts
+
+    def _publish(self):
+        """
+        Copy the detector's tracking state into a fresh snapshot.
+
+        Runs on the worker thread, which is the only thread allowed to read the
+        detector's attributes. The homography_updated flag is consumed here and
+        converted into a monotonic counter, so no consumer has to clear it.
+
+        Every attribute is read bare: SIFTModelDetectorMP.__init__ defines all
+        of them, so a missing one is a broken contract that should show up in
+        the log rather than be papered over with a default that yields a
+        plausible but wrong snapshot. run()'s except Exception covers the call.
+        """
+        d = self.sift_detector
+
+        if d.homography_updated:
+            self._generation += 1
+            d.homography_updated = False
+
+        snapshot = TrackingSnapshot(
+            H=None if d.requires_homography else d.H,
+            flipped=bool(self.mirror.flip),
+            rect_pts=None if d.requires_homography else d.last_rect_pts,
+            tracking=not d.requires_homography,
+            age=d.frames_since_last_detection,
+            status_text=d.get_tracking_status(),
+            detect_generation=self._generation,
+        )
+
+        with self.lock:
+            self.snapshot = snapshot
 
     def trigger_redetect(self):
         """Manually trigger re-detection of the template."""

@@ -23,15 +23,19 @@ logging.basicConfig(
 )
 
 # Import from new modular structure
-from src.config import CameraConfig, AudioConfig, WorkerConfig, UIConfig, TapDetectionConfig
+from src.config import (CameraConfig, AudioConfig, WorkerConfig, UIConfig,
+                        TapDetectionConfig, InteractionConfig, GestureDetectorConfig)
 from src.core.utils import select_camera_port, load_map_parameters, is_gesture_valid
 from src.audio.audio import AmbientSoundPlayer, ZoneAudioPlayer
 from src.detection.gesture_detection import GestureDetector, MovementMedianFilter
 from src.detection.pose_detector import CombinedPoseDetector
 from src.detection.sift_detector import SIFTModelDetectorMP
 from src.core.interaction_policy import InteractionPolicy2D
+from src.core.tracking import FrameStamp, TrackingSnapshot
 from src.core.workers import PoseWorker, SIFTWorker, AudioWorker, AudioCommand
 from src.core.display_thread import DisplayThread
+from src.core.containers import Components, Workers
+from src.core.config_overrides import add_arguments, apply_overrides
 from src.ui.display import draw_map_tracking, draw_ui_overlay, setup_camera
 
 logger = logging.getLogger(__name__)
@@ -50,7 +54,7 @@ def initialize_system(model_path, cam_port=None):
             auto-detection is skipped entirely (required for daemon runs).
 
     Returns:
-        dict: Dictionary containing all initialized components
+        Components: Initialized system components
     """
     logger.info("Initializing CamIO system...")
 
@@ -68,8 +72,8 @@ def initialize_system(model_path, cam_port=None):
         motion_filter = MovementMedianFilter()
         interact = InteractionPolicy2D(model)
         camio_player = ZoneAudioPlayer(model)
-        crickets_player = AmbientSoundPlayer(model['crickets'])
-        heartbeat_player = AmbientSoundPlayer(model['heartbeat'])
+        crickets_player = AmbientSoundPlayer(model.get('crickets'))
+        heartbeat_player = AmbientSoundPlayer(model.get('heartbeat'))
     else:
         logger.error(f"Unknown model type: {model['modelType']}")
         raise ValueError(f"Unsupported model type: {model['modelType']}")
@@ -82,18 +86,18 @@ def initialize_system(model_path, cam_port=None):
 
     logger.info("System initialization complete")
 
-    return {
-        'model': model,
-        'cam_port': cam_port,
-        'model_detector': model_detector,
-        'pose_detector': pose_detector,
-        'gesture_detector': gesture_detector,
-        'motion_filter': motion_filter,
-        'interact': interact,
-        'camio_player': camio_player,
-        'crickets_player': crickets_player,
-        'heartbeat_player': heartbeat_player
-    }
+    return Components(
+        model=model,
+        cam_port=cam_port,
+        model_detector=model_detector,
+        pose_detector=pose_detector,
+        gesture_detector=gesture_detector,
+        motion_filter=motion_filter,
+        interact=interact,
+        camio_player=camio_player,
+        crickets_player=crickets_player,
+        heartbeat_player=heartbeat_player,
+    )
 
 
 def create_worker_threads(components, stop_event):
@@ -101,11 +105,11 @@ def create_worker_threads(components, stop_event):
     Create and start background worker threads.
 
     Args:
-        components (dict): Dictionary of system components
+        components (Components): System components
         stop_event (threading.Event): Event for coordinated shutdown
 
     Returns:
-        dict: Dictionary containing workers and synchronization objects
+        Workers: Worker threads and synchronization objects
     """
     logger.info("Creating worker threads...")
 
@@ -116,7 +120,7 @@ def create_worker_threads(components, stop_event):
 
     # Create workers
     pose_worker = PoseWorker(
-        components['pose_detector'],
+        components.pose_detector,
         pose_queue,
         lock,
         processing_scale=CameraConfig.POSE_PROCESSING_SCALE,
@@ -124,7 +128,7 @@ def create_worker_threads(components, stop_event):
     )
 
     sift_worker = SIFTWorker(
-        components['model_detector'],
+        components.model_detector,
         sift_queue,
         lock,
         stop_event=stop_event
@@ -132,9 +136,9 @@ def create_worker_threads(components, stop_event):
 
     # Create audio worker for non-blocking audio playback
     audio_worker = AudioWorker(
-        components['camio_player'],
-        components['heartbeat_player'],
-        components['crickets_player'],
+        components.camio_player,
+        components.heartbeat_player,
+        components.crickets_player,
         stop_event
     )
 
@@ -145,14 +149,14 @@ def create_worker_threads(components, stop_event):
 
     logger.info("Worker threads started")
 
-    return {
-        'pose_queue': pose_queue,
-        'sift_queue': sift_queue,
-        'lock': lock,
-        'pose_worker': pose_worker,
-        'sift_worker': sift_worker,
-        'audio_worker': audio_worker
-    }
+    return Workers(
+        audio_worker=audio_worker,
+        pose_worker=pose_worker,
+        sift_worker=sift_worker,
+        pose_queue=pose_queue,
+        sift_queue=sift_queue,
+        lock=lock,
+    )
 
 
 def setup_signal_handler(stop_event):
@@ -173,53 +177,100 @@ def setup_signal_handler(stop_event):
     signal.signal(signal.SIGTERM, signal_handler)
 
 
-def feed_worker_queues(frame, gray, workers, model_detector):
+def feed_worker_queues(frame, gray, workers, snapshot, stamp=None):
+    """Replace queued frames without waiting for either detector."""
+    H = snapshot.H
+    pose = (frame, H if H is not None else IDENTITY_3)
+    if stamp:
+        gray = (gray, stamp)
+        pose += (stamp,)
+    for inbox, item in ((workers.sift_queue, gray), (workers.pose_queue, pose)):
+        if inbox.full():
+            try:
+                inbox.get_nowait()
+            except queue.Empty:
+                pass
+        inbox.put_nowait(item)
+
+
+def mark_hand_missing(hand_state, audio_worker, now=None, *, immediate=False):
     """
-    Feed frames to worker queues for background processing.
+    Note a frame with no usable finger position, tearing the hand state down
+    only once the position has been missing for longer than the grace window.
+
+    Both callers mean the same thing - an invalid gesture and a lost map
+    homography each leave the loop with no finger position this frame. Acting
+    on the first one restarted the "hand just appeared" scenario, which resets
+    the zone filter, begins a fresh cooldown and overwrites prev_zone_name with
+    the zone under the finger, silencing that zone until the finger leaves it.
 
     Args:
-        frame: Color camera frame
-        gray: Grayscale camera frame
-        workers (dict): Worker threads and queues
-        model_detector: SIFT detector instance
+        hand_state (dict): Hand detection state tracking
+        audio_worker (AudioWorker): Audio worker for non-blocking playback
     """
-    # Feed SIFT worker (always use latest frame, drop old ones)
-    try:
-        workers['sift_queue'].put_nowait(gray)
-    except queue.Full:
-        try:
-            _ = workers['sift_queue'].get_nowait()
-        except queue.Empty:
-            pass
-        try:
-            workers['sift_queue'].put_nowait(gray)
-        except queue.Full:
-            pass
+    if not hand_state['was_detected']:
+        return
 
-    # Feed pose worker with frame and current homography
-    H_current = model_detector.H if model_detector.H is not None else IDENTITY_3
-    try:
-        workers['pose_queue'].put_nowait((frame, H_current))
-    except queue.Full:
-        try:
-            _ = workers['pose_queue'].get_nowait()
-        except queue.Empty:
-            pass
-        try:
-            workers['pose_queue'].put_nowait((frame, H_current))
-        except queue.Full:
-            pass
+    now = time.monotonic() if now is None else now
+    if not hand_state['missing_since']:
+        hand_state['missing_since'] = now
+    if not immediate and now - hand_state['missing_since'] < InteractionConfig.HAND_LOSS_GRACE_SECONDS:
+        return
+
+    audio_worker.enqueue_command(AudioCommand('heartbeat_pause'))
+    audio_worker.enqueue_command(AudioCommand('crickets_play'))
+    hand_state['was_detected'] = False
+    hand_state['first_detected_ts'] = 0.0
+    hand_state['missing_since'] = 0.0
+    hand_state.pop('last_zone', None)
+    hand_state.pop('two_finger', None)
+
+
+def two_finger_details_due(hand_state, zone_id, hotspots, now):
+    """
+    True once, when the two-finger pose has rested on one zone for
+    TWO_FINGER_HOLD_SECONDS. Moving to another zone, or leaving the pose for
+    longer than TWO_FINGER_GRACE_SECONDS, starts a new hold.
+    """
+    cfg = GestureDetectorConfig
+    hold = hand_state.get('two_finger')
+    # Slow but consecutive observations are different from a detected release.
+    if (not hold or hold['zone'] != zone_id or now - hold['seen'] > hand_state.get('max_gap', 0.75)
+            or ('break' in hold and now - hold['break'] >= cfg.TWO_FINGER_GRACE_SECONDS)):
+        hold = {'zone': zone_id, 'since': now, 'seen': now, 'played': False, 'count': 0}
+        hand_state['two_finger'] = hold
+    hold.pop('break', None)
+    hold['seen'] = now
+    hold['count'] += 1
+    if hold['played'] or zone_id not in hotspots or hold['count'] < 3:
+        return False
+    if now - hold['since'] >= cfg.TWO_FINGER_HOLD_SECONDS:
+        hold['played'] = True
+        return True
+    return False
+
+
+def recent_zone(state, now, position, model):
+    memory = state.get('last_zone')
+    if not memory or len(memory) != 3:
+        return None
+    zone, seen, xy = memory
+    scale = model.get('pixels_per_cm') or 20
+    if (0 <= now - seen <= InteractionConfig.DOUBLE_TAP_ZONE_MEMORY_SECONDS
+            and np.linalg.norm(np.asarray(position[:2]) - xy) <= scale):
+        return zone
+    return None
 
 
 def process_gestures_and_audio(gesture_loc, gesture_status, components,
-                               last_double_tap_ts, audio_worker, hand_state):
+                               last_double_tap_ts, audio_worker, hand_state, now=None):
     """
     Process detected gestures and trigger appropriate audio feedback.
 
     Args:
         gesture_loc: Detected gesture location
         gesture_status: Status of the gesture
-        components (dict): System components
+        components (Components): System components
         last_double_tap_ts (float): Timestamp of last double-tap
         audio_worker (AudioWorker): Audio worker for non-blocking playback
         hand_state (dict): Hand detection state tracking
@@ -231,19 +282,22 @@ def process_gestures_and_audio(gesture_loc, gesture_status, components,
     # Zone filter uses 10 samples at ~30-60fps = ~0.3s to stabilize
     ZONE_AUDIO_COOLDOWN = 0.8  # Increased to ensure filter stabilizes before playing audio
     
-    if not is_gesture_valid(gesture_loc):
-        # No hand detected - switch to crickets
-        if hand_state['was_detected']:
-            audio_worker.enqueue_command(AudioCommand('heartbeat_pause'))
-            audio_worker.enqueue_command(AudioCommand('crickets_play'))
-        
-        # Reset hand state
-        hand_state['was_detected'] = False
-        hand_state['first_detected_ts'] = 0.0
+    now = time.monotonic() if now is None else now
+    valid = is_gesture_valid(gesture_loc)
+    if not valid or gesture_status != 'two_finger':
+        if gesture_status == 'double_tap':
+            hand_state.pop('two_finger', None)
+        elif 'two_finger' in hand_state:
+            hand_state['two_finger'].setdefault('break', now)
+    if not valid or hand_state['missing_since']:
+        mark_hand_missing(hand_state, audio_worker, now)
+    if not valid:
         return last_double_tap_ts, hand_state
 
     # Hand detected
-    if not hand_state['was_detected']:
+    hand_state['missing_since'] = 0.0
+    appeared = not hand_state['was_detected']
+    if appeared:
         # Hand just appeared - pause crickets, play map description, start heartbeat
         audio_worker.enqueue_command(AudioCommand('crickets_pause'))
         
@@ -259,56 +313,44 @@ def process_gestures_and_audio(gesture_loc, gesture_status, components,
         audio_worker.enqueue_command(AudioCommand('heartbeat_play'))
         
         # Reset zone filter to ensure clean tracking from start
-        components['interact'].reset_zone_filter()
-        
-        # Update zone tracking and set prev_zone_name to prevent zone audio on first appearance
-        zone_id = components['interact'].push_gesture(gesture_loc)
-        if zone_id in components['camio_player'].hotspots:
-            components['camio_player'].prev_zone_name = components['camio_player'].hotspots[zone_id]['textDescription']
-        else:
-            components['camio_player'].prev_zone_name = None
-        
-        # Update hand state
+        components.interact.reset_zone_filter()
+
         hand_state['was_detected'] = True
-        hand_state['first_detected_ts'] = time.time()
-        
-        return last_double_tap_ts, hand_state
+        hand_state['first_detected_ts'] = now
 
-    # Check if we're still in the cooldown period after hand first appeared
-    time_since_first_detection = time.time() - hand_state['first_detected_ts'] if hand_state['first_detected_ts'] > 0 else 999
-    in_cooldown = time_since_first_detection < ZONE_AUDIO_COOLDOWN
+    player = components.camio_player
+    filtered = components.interact.push_gesture(gesture_loc)
+    # Remember actual mask hits only. The mode lags by several observations.
+    zone = getattr(components.interact, 'current_zone', filtered)
+    if zone in player.hotspots:
+        hand_state['last_zone'] = (zone, now, tuple(gesture_loc[:2]))
 
-    # Handle double-tap
-    if gesture_status == 'double_tap':
-        now = time.time()
+    if gesture_status == 'two_finger':
+        if two_finger_details_due(hand_state, zone, player.hotspots, now):
+            audio_worker.enqueue_command(AudioCommand('play_zone', zone_id=zone,
+                                                      gesture_status='double_tap'))
+    elif gesture_status == 'double_tap':
         if now - last_double_tap_ts > TapDetectionConfig.DOUBLE_TAP_COOLDOWN_MAIN:
-            try:
-                zone_id = components['interact'].push_gesture(gesture_loc)
-                audio_worker.enqueue_command(
-                    AudioCommand('play_zone', zone_id=zone_id, gesture_status='double_tap')
-                )
-                last_double_tap_ts = now
-                logger.info(f"Double-tap processed for zone {zone_id}")
-            except Exception as e:
-                logger.error(f"Error handling double_tap: {e}")
-    elif not in_cooldown:
-        # Normal gesture processing (only if not in cooldown)
-        zone_id = components['interact'].push_gesture(gesture_loc)
-        audio_worker.enqueue_command(
-            AudioCommand('play_zone', zone_id=zone_id, gesture_status=gesture_status)
-        )
+            if zone not in player.hotspots:
+                recent = recent_zone(hand_state, now, gesture_loc, getattr(components, 'model', {}))
+                if recent is not None:
+                    zone = recent
+            audio_worker.enqueue_command(AudioCommand('play_zone', zone_id=zone,
+                                                      gesture_status='double_tap'))
+            last_double_tap_ts = now
+    elif appeared or now - hand_state['first_detected_ts'] < ZONE_AUDIO_COOLDOWN:
+        if filtered in player.hotspots:
+            player.previous_zone = filtered
+            player.prev_zone_name = player.hotspots[filtered]['textDescription']
+        elif appeared:
+            player.prev_zone_name = None
     else:
-        # In cooldown - update zone tracking but don't play audio
-        zone_id = components['interact'].push_gesture(gesture_loc)
-        # Also update prev_zone_name to track current zone during cooldown
-        # This prevents audio from playing when cooldown expires
-        if zone_id in components['camio_player'].hotspots:
-            components['camio_player'].prev_zone_name = components['camio_player'].hotspots[zone_id]['textDescription']
-
+        audio_worker.enqueue_command(AudioCommand('play_zone', zone_id=filtered,
+                                                  gesture_status=gesture_status))
     return last_double_tap_ts, hand_state
 
 
-def handle_keyboard_input(waitkey, stop_event, frame, workers, components):
+def handle_keyboard_input(waitkey, stop_event, frame, workers):
     """
     Handle keyboard input for user controls.
 
@@ -316,8 +358,7 @@ def handle_keyboard_input(waitkey, stop_event, frame, workers, components):
         waitkey: Key code from cv.waitKey()
         stop_event: Event for shutdown signaling
         frame: Current camera frame
-        workers (dict): Worker threads and queues
-        components (dict): System components
+        workers (Workers): Worker threads and queues
 
     Returns:
         bool: True if should continue, False if should exit
@@ -332,27 +373,25 @@ def handle_keyboard_input(waitkey, stop_event, frame, workers, components):
     if waitkey == ord('h'):
         logger.info("Manual re-detection triggered by user")
         gray_now = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
-        components['model_detector'].requires_homography = True
-        components['model_detector'].last_rect_pts = None
 
         # Force feed the frame to SIFT worker
         for _ in range(3):
             try:
-                workers['sift_queue'].put_nowait(gray_now)
+                workers.sift_queue.put_nowait(gray_now)
             except queue.Full:
                 try:
-                    _ = workers['sift_queue'].get_nowait()
+                    _ = workers.sift_queue.get_nowait()
                 except queue.Empty:
                     pass
                 try:
-                    workers['sift_queue'].put_nowait(gray_now)
+                    workers.sift_queue.put_nowait(gray_now)
                 except queue.Full:
                     pass
-        workers['sift_worker'].trigger_redetect()
+        workers.sift_worker.trigger_redetect()
 
     # Toggle blips
     if waitkey == ord('b'):
-        workers['audio_worker'].enqueue_command(AudioCommand('toggle_blips'))
+        workers.audio_worker.enqueue_command(AudioCommand('toggle_blips'))
 
     return True
 
@@ -383,52 +422,24 @@ def initialize_display(use_threaded, headless=False):
         return None
 
 
-def capture_and_preprocess(cap, prof_times):
-    """
-    Capture frame from camera and convert to grayscale.
-    
-    Args:
-        cap: Camera capture object
-        prof_times (dict): Performance timing dictionary
-        
-    Returns:
-        tuple: (success, frame, gray) or (False, None, None) on error
-    """
-    frame_start = time.time()
-    ret, frame = cap.read()
-    prof_times['capture'] += time.time() - frame_start
-    
+def capture_and_preprocess(cap, prof_times, mirror, sequence):
+    start = time.monotonic()
+    if hasattr(cap, 'read_stamped'):
+        ret, frame, sequence, captured = cap.read_stamped()
+    else:
+        ret, frame = cap.read()
+        captured = time.monotonic()
+    prof_times['capture'] += time.monotonic() - start
     if not ret:
-        logger.error("No camera image returned")
-        return False, None, None
-    
-    # Convert to grayscale for SIFT
-    t = time.time()
+        return None
+    start = time.monotonic()
+    frame, flipped = mirror.orient(frame)
     gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
-    prof_times['gray'] += time.time() - t
-    
-    return True, frame, gray
+    prof_times['gray'] += time.monotonic() - start
+    return frame, gray, sequence, captured, flipped
 
 
-def get_pose_results(workers, prof_times):
-    """
-    Get latest pose detection results from worker thread.
-    
-    Args:
-        workers (dict): Worker threads and queues
-        prof_times (dict): Performance timing dictionary
-        
-    Returns:
-        tuple: (gesture_loc, gesture_status, annotated_frame)
-    """
-    t = time.time()
-    with workers['lock']:
-        gesture_loc, gesture_status, annotated = workers['pose_worker'].latest
-    prof_times['lock'] += time.time() - t
-    return gesture_loc, gesture_status, annotated
-
-
-def update_sleep_mode(components, cap, gesture_loc, sleep_state):
+def update_sleep_mode(cap, gesture_loc, sleep_state, snapshot):
     """
     Switch between active FPS and low-power sleep FPS.
 
@@ -436,12 +447,8 @@ def update_sleep_mode(components, cap, gesture_loc, sleep_state):
     searching for the detection area, it stays active so SIFT receives full
     quality, frequent frames.
     """
-    now = time.time()
-    model_detector = components['model_detector']
-    map_tracked = (
-        model_detector.H is not None and
-        not getattr(model_detector, 'requires_homography', True)
-    )
+    now = time.monotonic()
+    map_tracked = snapshot.tracking and snapshot.H is not None
     gesture_active = is_gesture_valid(gesture_loc)
 
     if not map_tracked or gesture_active:
@@ -471,60 +478,35 @@ def update_sleep_mode(components, cap, gesture_loc, sleep_state):
     return sleep_state
 
 
-def process_map_detection(components, workers, display_img, rect_flash_remaining, 
-                          gesture_loc, gesture_status, last_double_tap_ts, prof_times,
-                          hand_state):
-    """
-    Process map detection status and handle gestures/audio.
-    
-    Args:
-        components (dict): System components
-        workers (dict): Worker threads
-        display_img: Current display image
-        rect_flash_remaining (int): Flash counter for rectangle
-        gesture_loc: Current gesture location
-        gesture_status: Current gesture status
-        last_double_tap_ts (float): Last double-tap timestamp
-        prof_times (dict): Performance timing dictionary
-        hand_state (dict): Hand detection state tracking
-        
-    Returns:
-        tuple: (updated_display_img, rect_flash_remaining, last_double_tap_ts, updated_hand_state)
-    """
-    t = time.time()
-    
-    if components['model_detector'].H is None:
-        # Map not detected - play ambient crickets
-        if hand_state['was_detected']:
-            workers['audio_worker'].enqueue_command(AudioCommand('heartbeat_pause'))
-            workers['audio_worker'].enqueue_command(AudioCommand('crickets_play'))
-        hand_state['was_detected'] = False
-        hand_state['first_detected_ts'] = 0.0
-    else:
-        # Map detected - increment age counter
-        try:
-            components['model_detector'].frames_since_last_detection += 1
-        except Exception:
-            components['model_detector'].frames_since_last_detection = 1
-
-        # Draw tracking rectangle
-        display_img, rect_flash_remaining = draw_map_tracking(
-            display_img, components['model_detector'],
-            components['interact'], rect_flash_remaining
-        )
-
-        # Process gestures and audio
-        last_double_tap_ts, hand_state = process_gestures_and_audio(
-            gesture_loc, gesture_status, components, last_double_tap_ts,
-            workers['audio_worker'], hand_state
-        )
-    
-    prof_times['draw'] += time.time() - t
-    return display_img, rect_flash_remaining, last_double_tap_ts, hand_state
+def consume_observation(snapshot, observation, state, components, audio, last_tap, now):
+    """Advance gesture state at capture cadence. Expire stalled workers too."""
+    if state.get('context') != snapshot.context:
+        mark_hand_missing(state, audio, now, immediate=True)
+        components.interact.reset_zone_filter()
+        state['context'] = snapshot.context
+        last_tap = 0.0
+    if observation is None or not observation.usable(snapshot, now):
+        mark_hand_missing(state, audio, now, immediate=snapshot.context is None)
+        return last_tap, None, None, None
+    stamp = observation.stamp
+    if stamp.number > state.get('consumed', -1):
+        state['consumed'] = stamp.number
+        state['max_gap'] = stamp.max_age
+        if observation.hand and state.get('hand') != observation.hand:
+            state['hand'] = observation.hand
+            state.pop('two_finger', None)
+            state.pop('last_zone', None)
+            components.interact.reset_zone_filter()
+        last_tap, _ = process_gestures_and_audio(
+            observation.location, observation.status, components, last_tap,
+            audio, state, stamp.captured)
+    elif state['missing_since']:
+        mark_hand_missing(state, audio, now)
+    return last_tap, observation.location, observation.status, observation.image
 
 
 def handle_display_and_input(display_img, display_frame_counter, display_thread, 
-                             stop_event, frame, workers, components, prof_times,
+                             stop_event, frame, workers, prof_times,
                              fps_state, headless=False, sleep_active=False):
     """
     Handle frame display and keyboard input.
@@ -535,8 +517,7 @@ def handle_display_and_input(display_img, display_frame_counter, display_thread,
         display_thread: DisplayThread or None
         stop_event: Event for shutdown coordination
         frame: Current camera frame
-        workers (dict): Worker threads
-        components (dict): System components
+        workers (Workers): Worker threads
         prof_times (dict): Performance timing dictionary
         fps_state (dict): FPS tracking state
         headless (bool): Whether running in headless mode (no display)
@@ -581,7 +562,7 @@ def handle_display_and_input(display_img, display_frame_counter, display_thread,
     t = time.time()
     should_continue = True
     if waitkey != 255:  # 255 means no key pressed
-        if not handle_keyboard_input(waitkey, stop_event, frame, workers, components):
+        if not handle_keyboard_input(waitkey, stop_event, frame, workers):
             should_continue = False
     prof_times['key'] += time.time() - t
     
@@ -619,32 +600,55 @@ def update_performance_stats(frame_count, prof_start, prof_times, PROF_INTERVAL)
     return frame_count, prof_start, prof_times
 
 
+def apply_detect_flash(snapshot, last_detect_generation, rect_flash_remaining):
+    """
+    Start the tracking-rectangle flash when a new homography has landed.
+
+    The worker increments snapshot.detect_generation once per successful
+    detection. Comparing that counter against the value the consumer last saw
+    cannot lose a detection the way clearing a shared flag did.
+
+    Args:
+        snapshot (TrackingSnapshot): Current tracking state.
+        last_detect_generation (int): Generation this consumer last acted on.
+        rect_flash_remaining (int): Frames left in the flash already running.
+
+    Returns:
+        tuple: (rect_flash_remaining, last_detect_generation)
+    """
+    if snapshot.detect_generation != last_detect_generation:
+        return UIConfig.RECT_FLASH_FRAMES, snapshot.detect_generation
+    return rect_flash_remaining, last_detect_generation
+
+
 def run_main_loop(cap, components, workers, stop_event, headless=False):
     """
     Main processing loop for the CamIO system.
 
     Args:
         cap: Camera capture object
-        components (dict): System components
-        workers (dict): Worker threads and queues
+        components (Components): System components
+        workers (Workers): Worker threads and queues
         stop_event: Event for shutdown coordination
         headless (bool): Whether to run in headless mode (no display)
     """
     # Initialize state variables
     last_double_tap_ts = 0.0
     rect_flash_remaining = 0
+    last_detect_generation = 0
     timer = time.time() - 1
     
     # Hand detection state (consolidated into one dict)
     hand_state = {
         'was_detected': False,         # Whether hand was detected in previous frame
         'description_played': False,   # Whether map description has been played once
-        'first_detected_ts': 0.0       # Timestamp when hand was first detected (for cooldown)
+        'first_detected_ts': 0.0,      # Timestamp when hand was first detected (for cooldown)
+        'missing_since': 0.0           # When the finger position went missing
     }
     sleep_state = {
         'active': False,
         'target_fps': None,
-        'last_activity_ts': time.time()
+        'last_activity_ts': time.monotonic()
     }
     
     # FPS tracking state
@@ -667,54 +671,60 @@ def run_main_loop(cap, components, workers, stop_event, headless=False):
     display_thread = initialize_display(CameraConfig.USE_THREADED_DISPLAY, headless=headless)
 
     # Play welcome message at startup and start with crickets
-    workers['audio_worker'].enqueue_command(AudioCommand('play_welcome'))
-    workers['audio_worker'].enqueue_command(AudioCommand('crickets_play'))
+    workers.audio_worker.enqueue_command(AudioCommand('play_welcome'))
+    workers.audio_worker.enqueue_command(AudioCommand('crickets_play'))
 
+    last_frame = -1
     # Main processing loop
     while cap.isOpened() and not stop_event.is_set():
         _loop_start = time.time()
 
         # Capture and preprocess frame
-        success, frame, gray = capture_and_preprocess(cap, prof_times)
-        if not success:
+        sift = workers.sift_worker
+        capture = capture_and_preprocess(cap, prof_times, sift.mirror, last_frame + 1)
+        if capture is None or stop_event.is_set():
             break
-        
-        # Early exit check for responsiveness
-        if stop_event.is_set():
-            break
+        frame, gray, sequence, captured, flipped = capture
+        with workers.lock:
+            snapshot = sift.snapshot
+            observation = workers.pose_worker.observation
+        if flipped != snapshot.flipped or flipped != bool(sift.mirror.flip):
+            snapshot = TrackingSnapshot(flipped=flipped)
+        if sequence != last_frame:
+            last_frame = sequence
+            # Allow a full sleep poll plus scheduling jitter at 1 FPS.
+            fps = max(sleep_state['target_fps'] or CameraConfig.TARGET_FPS, 0.1)
+            stamp = FrameStamp(sequence, captured, flipped, snapshot.context,
+                               max(0.75, 1.5 / fps))
+            start = time.monotonic()
+            feed_worker_queues(frame.copy(), gray, workers, snapshot, stamp)
+            prof_times['feed'] += time.monotonic() - start
+        last_double_tap_ts, gesture_loc, gesture_status, annotated = consume_observation(
+            snapshot, observation, hand_state, components, workers.audio_worker,
+            last_double_tap_ts, time.monotonic())
+        display_img = frame if annotated is None else annotated.copy()
 
-        # Feed worker queues
-        t = time.time()
-        feed_worker_queues(frame, gray, workers, components['model_detector'])
-        prof_times['feed'] += time.time() - t
-
-        # Get latest pose detection results
-        gesture_loc, gesture_status, annotated = get_pose_results(workers, prof_times)
-        display_img = frame if annotated is None else annotated
-
-        # Check for homography update (triggers flash)
-        if getattr(components['model_detector'], 'homography_updated', False):
-            rect_flash_remaining = UIConfig.RECT_FLASH_FRAMES
-            components['model_detector'].homography_updated = False
-
-        # Process map detection and gestures
-        display_img, rect_flash_remaining, last_double_tap_ts, hand_state = process_map_detection(
-            components, workers, display_img, rect_flash_remaining,
-            gesture_loc, gesture_status, last_double_tap_ts, prof_times, hand_state
+        # A new homography means flash the rectangle.
+        rect_flash_remaining, last_detect_generation = apply_detect_flash(
+            snapshot, last_detect_generation, rect_flash_remaining
         )
 
-        sleep_state = update_sleep_mode(components, cap, gesture_loc, sleep_state)
+        if snapshot.context is not None:
+            display_img, rect_flash_remaining = draw_map_tracking(
+                display_img, snapshot, components.interact, rect_flash_remaining)
+
+        sleep_state = update_sleep_mode(cap, gesture_loc, sleep_state, snapshot)
 
         # Draw UI overlay
         t = time.time()
-        timer, fps_state = draw_ui_overlay(display_img, components['model_detector'],
+        timer, fps_state = draw_ui_overlay(display_img, snapshot,
                                            gesture_status, timer, fps_state, cap)
         prof_times['ui'] += time.time() - t
 
         # Handle display and keyboard input
         should_continue, display_frame_counter, fps_state = handle_display_and_input(
             display_img, display_frame_counter, display_thread,
-            stop_event, frame, workers, components, prof_times, fps_state,
+            stop_event, frame, workers, prof_times, fps_state,
             headless=headless, sleep_active=sleep_state['active']
         )
         if not should_continue:
@@ -750,24 +760,24 @@ def stop_all_sounds(components):
     Stop all currently playing sounds.
     
     Args:
-        components (dict): System components containing audio players
+        components (Components): System components containing audio players
     """
     logger.info("Stopping all sounds...")
-    
+
     # Stop ambient sounds
     try:
-        components['heartbeat_player'].pause_sound()
+        components.heartbeat_player.pause_sound()
     except Exception as e:
         logger.debug(f"Error stopping heartbeat: {e}")
-    
+
     try:
-        components['crickets_player'].pause_sound()
+        components.crickets_player.pause_sound()
     except Exception as e:
         logger.debug(f"Error stopping crickets: {e}")
-    
+
     # Stop all zone audio player sounds (includes welcome, goodbye, description, zones)
     try:
-        components['camio_player'].stop_all()
+        components.camio_player.stop_all()
     except Exception as e:
         logger.debug(f"Error stopping camio_player: {e}")
 
@@ -778,14 +788,14 @@ def cleanup(cap, components, workers):
 
     Args:
         cap: Camera capture object
-        components (dict): System components
-        workers (dict): Worker threads
+        components (Components): System components
+        workers (Workers): Worker threads
     """
     logger.info("Cleaning up resources...")
 
     # Save collected tap data if enabled
     try:
-        pose_detector = components.get('pose_detector')
+        pose_detector = components.pose_detector
         if pose_detector and hasattr(pose_detector, 'data_collector'):
             collector = pose_detector.data_collector
             logger.debug(f"Data collector found: enabled={collector.enabled}, "
@@ -805,18 +815,22 @@ def cleanup(cap, components, workers):
     except Exception as e:
         logger.error(f"Error saving collected tap data: {e}", exc_info=True)
 
+    # Finish pending backend work before the main thread takes over playback.
+    workers.audio_worker.stop()
+    workers.audio_worker.join(timeout=WorkerConfig.THREAD_SHUTDOWN_TIMEOUT)
+
     # Stop all currently playing sounds before goodbye
     stop_all_sounds(components)
     
     # Clear any pending audio commands in the queue
-    workers['audio_worker'].clear_queue()
+    workers.audio_worker.clear_queue()
 
     # Play goodbye using AudioWorker's blocking method (cleaner architecture)
     # This method bypasses the async queue and returns a player object
     try:
         logger.info("Playing goodbye message via AudioWorker blocking method...")
         
-        goodbye_player = workers['audio_worker'].play_goodbye_blocking()
+        goodbye_player = workers.audio_worker.play_goodbye_blocking()
         logger.info(f"Goodbye player created: {goodbye_player}")
         
         # Keep pyglet event loop running so audio can actually play
@@ -845,14 +859,12 @@ def cleanup(cap, components, workers):
 
     # Stop worker threads
     logger.info("Stopping worker threads...")
-    workers['pose_worker'].stop()
-    workers['sift_worker'].stop()
-    workers['audio_worker'].stop()
+    workers.pose_worker.stop()
+    workers.sift_worker.stop()
 
     # Wait for threads to exit
-    workers['pose_worker'].join(timeout=WorkerConfig.THREAD_SHUTDOWN_TIMEOUT)
-    workers['sift_worker'].join(timeout=WorkerConfig.THREAD_SHUTDOWN_TIMEOUT)
-    workers['audio_worker'].join(timeout=WorkerConfig.THREAD_SHUTDOWN_TIMEOUT)
+    workers.pose_worker.join(timeout=WorkerConfig.THREAD_SHUTDOWN_TIMEOUT)
+    workers.sift_worker.join(timeout=WorkerConfig.THREAD_SHUTDOWN_TIMEOUT)
 
     # Release camera and close windows
     cap.release()
@@ -868,25 +880,22 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='CamIO - Interactive Map System')
     parser.add_argument('--input1', help='Path to map configuration JSON file',
                        default='models/UkraineMap/UkraineMap.json')
-    parser.add_argument('--headless', action='store_true',
-                       help='Run in headless mode (no display window) - useful for Raspberry Pi daemon mode')
     parser.add_argument('--camera', type=int, default=None, metavar='PORT',
                        help='Camera port to use, skipping auto-detection. '
                             'Recommended for headless/daemon runs, where detecting '
                             'several cameras would otherwise need an interactive choice.')
+    add_arguments(parser)
     args = parser.parse_args()
 
-    # Apply headless mode to configuration if specified
-    if args.headless:
-        CameraConfig.HEADLESS = True
-        logger.info("Headless mode enabled via command line argument")
+    for line in apply_overrides(args):
+        logger.info(f"Config override: {line}")
 
     # Limit OpenCV's internal thread pool to reduce contention between workers
     cv.setNumThreads(2)
 
     # Initialize system
     components = initialize_system(args.input1, cam_port=args.camera)
-    cap = setup_camera(components['cam_port'])
+    cap = setup_camera(components.cam_port)
 
     # Setup shutdown handling
     stop_event = threading.Event()

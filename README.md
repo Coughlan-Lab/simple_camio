@@ -9,7 +9,7 @@ Description: Simple CamIO 2D is a Python version of CamIO specialized to a flat,
 - **Double-Tap Support**: Reliable double-tap detection for triggering actions
 - **Spatial Audio**: Zone-based audio feedback with ambient soundscapes
 - **SIFT Tracking**: Robust map tracking using SIFT/ORB feature matching
-- **Threaded Architecture**: Non-blocking camera capture and display for high performance (400+ FPS)
+- **Threaded Architecture**: Non-blocking camera capture and display
 - **Data Collection**: Automatic collection of tap detection data for classifier training
 - **Headless Mode**: Run without display window - perfect for Raspberry Pi daemon deployment
 - **Low-Power Sleep**: Drops to 1 FPS once the map is tracked and no hand has been seen for a while
@@ -20,10 +20,9 @@ Simple CamIO can now automatically collect tap detection data while you use the 
 
 **Quick Start:**
 
-1. Enable in `src/config.py`: `TapDetectionConfig.COLLECT_TAP_DATA = True`
-2. Run the program normally: `python simple_camio.py`
-3. Perform taps as usual - data is collected automatically
-4. Train on your data: `python -m src.tap_classifier.train_tap_classifier --train-from-collected --data-dir data/tap_dataset`
+1. Run with collection enabled: `python simple_camio.py --collect-tap-data`
+2. Perform taps as usual - data is collected automatically
+3. Train on your data: `python -m src.tap_classifier.train_tap_classifier --train-from-collected --data-dir data/tap_dataset`
 
 For detailed instructions, see [DATA_COLLECTION_GUIDE.md](src/tap_classifier/DATA_COLLECTION_GUIDE.md).
 
@@ -47,6 +46,55 @@ For best performance, we recommend the camera sit above the map to get a fronto-
 
 ## Running Simple CamIO
 
+### Maps exported by the existing maker
+
+The reader accepts the maker's existing loose-file export. Put all four downloads
+in one map folder, keeping their filenames:
+
+```text
+MyMap/
+├── MyMap.json                # Runtime model
+├── MyMap.png                 # RGB zone mask
+├── template.png              # Source image; extension follows the original
+├── MyMap.camio-project.json  # Editable maker project
+└── Audio/tts/                # Generated zone-<id>.wav narration
+```
+
+The folder can be outside the application and can be renamed or moved intact.
+For example, `models/MyMap/Audio/tts/zone-1.wav` in the exported JSON resolves
+inside the folder containing that JSON. The reader passes absolute paths to
+CamIO in memory; it does not rewrite the JSON. Application sounds such as
+`MP3/welcome_message.mp3` resolve from the installed application directory.
+
+Run these commands from the fork directory, using your Python environment:
+
+```bash
+# Check images, zone colors and shared sounds before creating narration
+venv-tts/bin/python -m src.map_reader --input1 /path/MyMap/MyMap.json --allow-missing-audio
+
+# Generate missing narration; use the actual installed Piper executable
+venv-tts/bin/python -m src.tts.generate_audio --input1 /path/MyMap/MyMap.json --piper-bin venv-tts/bin/piper
+
+# Check the completed map, including narration files
+venv-tts/bin/python -m src.map_reader --input1 /path/MyMap/MyMap.json
+
+# Start the main application; it uses the reader automatically
+venv-tts/bin/python simple_camio.py --input1 /path/MyMap/MyMap.json --camera 0
+```
+
+An empty map description disables its audio reference in memory. Zone identity
+comes from the maker's `zone-N` audio filename and color-linked navigation nodes.
+Existing audio can also be found by a unique filename stem, then by a unique
+normalized zone label. Ambiguous matches stop loading with an error. Arbitrary
+renaming of image files or unrelated audio names cannot be inferred reliably.
+Keep the maker filenames for the normal workflow. PNG and JPEG are supported;
+other source formats depend on the installed OpenCV decoder.
+
+For the maker's normal `Audio/tts/*.wav` output, generating narration preserves
+the JSON bytes, including its original `models/<name>/...` paths. Legacy models
+that need a different generated audio format or directory retain the TTS CLI's
+path-update behavior. See [integration status and review findings](docs/map-reader-integration.md).
+
 To run with the default map (UkraineMap):
 ```powershell
 python simple_camio.py
@@ -67,7 +115,10 @@ unattended runs.
 
 To run in headless mode (no display window, suitable for Raspberry Pi daemon):
 ```bash
-# Inside a virtual display, so pyglet can still reach an audio device
+# Without a display, use pygame
+python simple_camio.py --headless --camera 0
+
+# To use pyglet with a virtual display
 xvfb-run -a python simple_camio.py --headless --camera 0 --input1 models/CnapMap/CnapFirstFloor.json
 
 # Or against an existing display
@@ -76,8 +127,8 @@ DISPLAY=:0 python simple_camio.py --headless --camera 0
 Stop it with Ctrl+C or `SIGTERM`; both run the full shutdown (workers joined,
 camera released, goodbye message played).
 
-**Note for Raspberry Pi:** Headless mode requires `xvfb` or a `DISPLAY` environment variable for audio support.
-Install with: `sudo apt-get install xvfb`
+With no reachable display, CamIO tries pygame. The supplied systemd
+unit uses xvfb for pyglet. Both need access to an audio output.
 
 See [RASPBERRY_PI_DAEMON.md](RASPBERRY_PI_DAEMON.md) for detailed instructions on running as a Linux daemon/service.
 
@@ -104,7 +155,7 @@ To use, simply make a pointing gesture by extending the index finger out and cur
 
 1. **Clone the repository:**
    ```powershell
-   git clone https://github.com/Coughlan-Lab/simple_camio.git
+   git clone https://github.com/samaranin/simple_camio.git
    cd simple_camio
    ```
 
@@ -213,6 +264,52 @@ All tunable parameters are centralized in `src/config.py`:
 - Enable `USE_THREADED_DISPLAY=True` for non-blocking display (recommended for high FPS)
 - Adjust `DISPLAY_FRAME_SKIP` to control display rate (less critical with threaded display)
 
+**Runtime overrides:**
+
+A handful of settings can be changed at runtime instead of by editing
+`src/config.py`, via a CLI flag or a `CAMIO_*` environment variable. A flag
+wins over its environment variable, which wins over the class default:
+
+| Flag | Environment variable | Overrides |
+| --- | --- | --- |
+| `--headless` | `CAMIO_HEADLESS=1` | `CameraConfig.HEADLESS` |
+| `--resolution WxH` | `CAMIO_RESOLUTION=WxH` | `CameraConfig.DEFAULT_WIDTH`/`DEFAULT_HEIGHT` |
+| `--camera-backend {any,dshow,msmf,v4l2}` | `CAMIO_CAMERA_BACKEND=...` | `CameraConfig.BACKEND` |
+| `--collect-tap-data` | `CAMIO_COLLECT_TAP_DATA=1` | `TapDetectionConfig.COLLECT_TAP_DATA` |
+| `--log-level {DEBUG,INFO,WARNING,ERROR}` | `CAMIO_LOG_LEVEL=...` | the root logger's level |
+
+Run `python simple_camio.py --help` for the full flag list.
+
+## Zone narration
+
+**Generate missing audio before deployment.** A fresh clone includes zone
+recordings for UkraineMap, CnapMap and Heart. Their map overviews and the
+15 names and 15 detail clips for SolarSystem need generation or copying.
+SolarSystem has no overview text. Git ignores generated WAVs.
+
+Install [Piper and the Ukrainian voice](docs/tts-setup.md) on the build
+machine. Run this command for each model you deploy.
+
+```bash
+python -m src.tts.generate_audio --input1 models/SolarSystem/SolarSystem.json
+```
+
+Existing recordings and valid generated clips are reused. Use `--force`
+after editing narration text. The CLI updates legacy paths when needed
+after successful generation. Standard editor paths stay unchanged.
+Copy the model folder including its audio to the device.
+
+CamIO plays available clips without Piper. With `TTSConfig.RUNTIME_FALLBACK`
+enabled (the default), a background worker tries to generate missing clips
+when Piper and its local voice are available. Missing clips stay silent
+until ready. Runtime leaves the JSON untouched.
+
+Point to hear a zone. Double-tap or hold the index and middle fingers over
+one zone for at least 0.4 seconds and three distinct observations to request
+its detail sentence. Without a detail clip, CamIO repeats the zone name.
+A tap just outside a zone may reuse a hit within 1.5 seconds and 1 cm
+(20 mask pixels on maps without calibration).
+
 ## Troubleshooting
 
 **Map not detected:**
@@ -223,7 +320,7 @@ All tunable parameters are centralized in `src/config.py`:
 
 **Taps not detected:**
 - Verify your pointing gesture (flat hand, extended index finger)
-- Enable debug logging: change `level` in the `logging.basicConfig(...)` call near the top of `simple_camio.py`
+- Enable debug logging: `python simple_camio.py --log-level DEBUG`
 - Check `scale_factor` values in logs (should be 0.35-1.0)
 - Try collecting real-world data and retraining the classifier
 
@@ -255,7 +352,7 @@ __________________________________________________
 1. Download and install Python 3.9.13 from https://www.python.org.
 2. From the command line, in your working directory, type and enter "python -m venv camio"
 3. Then type and enter "camio\Scripts\activate"
-4. Then type and enter "git clone https://github.com/Coughlan-Lab/simple_camio.git"
+4. Then type and enter "git clone https://github.com/samaranin/simple_camio.git"
 5. Then type and enter "cd simple_camio" followed by "git fetch"
 6. Then type and enter "pip install -r requirements.txt"
 

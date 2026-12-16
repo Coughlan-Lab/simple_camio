@@ -1,0 +1,14 @@
+# Optional: text-to-speech for zone narration.
+#
+# Not part of requirements.txt because it has no wheel for 32-bit Raspberry Pi
+# OS - an unconditional dependency here would break `pip install -r
+# requirements.txt` for the whole application on that platform, not just
+# narration (see docs/tts-setup.md).
+#
+# Install with:
+#   uv pip install --python .venv/bin/python -r requirements-tts.txt
+#
+# Required for offline generation or optional background synthesis only.
+# Existing audio plays without Piper. Generated WAVs are excluded from Git.
+# GPL-3.0-or-later. See docs/tts-setup.md before redistribution.
+piper-tts>=1.7.0,<2.0

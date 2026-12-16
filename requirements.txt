@@ -17,3 +17,8 @@ pyglet>=1.5.0,<3.0.0
 # X11). src/audio/audio.py imports it lazily, so the app runs without it, but
 # headless deployments need it present.
 pygame>=2.0.0
+
+# Text-to-speech for zone narration (piper-tts) is NOT listed here: it has no
+# 32-bit wheel, and this file must keep installing on every supported device,
+# 32-bit Raspberry Pi OS included. Generated narration is excluded from Git.
+# Copy prepared clips or install optional synthesis per docs/tts-setup.md.

@@ -5,6 +5,7 @@ Knows the shape of a model JSON and nothing else: no Piper, no audio backends, n
 file formatting. That keeps it testable with a plain dict.
 """
 
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,7 +19,7 @@ MAP_DESCRIPTION_INDEX = -1
 class NarrationEntry:
     """One piece of narration a model asks for."""
 
-    kind: str          # 'hotspot' or 'map_description'
+    kind: str          # 'hotspot', 'detail' or 'map_description'
     index: int         # position in model['hotspots'], or MAP_DESCRIPTION_INDEX
     text: str          # what should be spoken; '' when the model has no text
     audio_path: str    # the path the model currently names
@@ -57,6 +58,21 @@ def generated_path(audio_path, subdir=None):
 #: Fixed output stem for a model's description, which has no basename of its own.
 MAP_DESCRIPTION_STEM = 'map_description'
 
+#: Suffix that turns a zone's clip name into its detail clip name.
+DETAIL_SUFFIX = '-detail'
+
+
+def detail_path(audio_path, subdir=None):
+    """
+    Where a zone's detail sentence (played on a double tap) is generated.
+
+    It sits next to the zone's generated clip, so each detail stays traceable
+    to its zone: Audio/tts/zone-1.wav -> Audio/tts/zone-1-detail.wav, and a
+    legacy Audio/Aorta.mp3 -> Audio/tts/Aorta-detail.wav.
+    """
+    generated = generated_path(audio_path, subdir)
+    return generated.with_name(generated.stem + DETAIL_SUFFIX + '.wav')
+
 #: Minimum size of a real WAV file (the RIFF/fmt header alone is this big).
 #: piper creates its --output_file immediately at 0 bytes and fills it only
 #: when synthesis completes, so a run interrupted by a power cut or
@@ -74,7 +90,7 @@ def _is_usable(path):
     run regenerates it instead of leaving the zone silent forever.
     """
     try:
-        return path.stat().st_size >= MIN_VALID_WAV_BYTES
+        return path.is_file() and path.stat().st_size >= MIN_VALID_WAV_BYTES
     except OSError:
         return False
 
@@ -91,6 +107,9 @@ def output_path(entry, subdir=None):
     """
     if entry.kind == 'hotspot':
         return generated_path(entry.audio_path, subdir)
+    if entry.kind == 'detail':
+        # The reader already names the generated destination (detail_path).
+        return Path(entry.audio_path)
     parent = Path(entry.audio_path).parent
     subdir = subdir or TTSConfig.GENERATED_SUBDIR
     if parent.name == subdir:
@@ -115,6 +134,19 @@ def narration_entries(model):
         for index, hotspot in enumerate(model.get('hotspots', []))
     ]
 
+    # Detail sentences come from the map's optional <name>.details.json, which
+    # the reader attaches in memory as detailText/detailAudio.
+    entries.extend(
+        NarrationEntry(
+            kind='detail',
+            index=index,
+            text=(hotspot.get('detailText') or '').strip(),
+            audio_path=hotspot['detailAudio'],
+        )
+        for index, hotspot in enumerate(model.get('hotspots', []))
+        if hotspot.get('detailAudio')
+    )
+
     if model.get('map_description'):
         entries.append(NarrationEntry(
             kind='map_description',
@@ -130,16 +162,56 @@ def pending(entries, *, force=False, subdir=None):
     """
     The entries that need synthesizing.
 
-    Skips anything with no text or no path. Skips anything whose output already
-    exists and is large enough to be real audio, unless force is set: existing
-    audio is never replaced by accident. An existing file too small to be a
-    valid WAV is treated as missing (see MIN_VALID_WAV_BYTES), so damage from
+    Skips anything with no text or no path. Reuses either the named recording
+    or its generated output when usable, unless force is set. A file too small
+    to be a valid WAV is treated as missing (see MIN_VALID_WAV_BYTES), so damage from
     an interrupted run self-heals on the next call.
     """
     result = []
     for entry in entries:
         if not entry.text or not entry.audio_path:
             continue
-        if force or not _is_usable(output_path(entry, subdir)):
+        if force or not (_is_usable(Path(entry.audio_path))
+                         or _is_usable(output_path(entry, subdir))):
             result.append(entry)
     return result
+
+
+def conflicting_outputs(entries):
+    """Generated destinations claimed by multiple entries needing a recording.
+
+    Include textless entries and explicitly owned recordings: another entry
+    must not adopt their audio as its generated replacement. Explicitly shared
+    usable recordings remain valid.
+    """
+    claims = Counter()
+    generated = set()
+    for entry in entries:
+        if not entry.audio_path:
+            continue
+        source = Path(entry.audio_path)
+        if _is_usable(source):
+            claims[source] += 1
+        else:
+            target = output_path(entry)
+            claims[target] += 1
+            generated.add(target)
+    return {path for path in generated if claims[path] > 1}
+
+
+def use_generated_audio(model):
+    """Point playback at usable generated clips in memory, preserving recordings."""
+    entries = narration_entries(model)
+    conflicts = conflicting_outputs(entries)
+    for entry in entries:
+        if entry.kind == 'detail':
+            continue  # already named at its generated destination
+        if not entry.audio_path or _is_usable(Path(entry.audio_path)):
+            continue
+        generated = output_path(entry)
+        if generated in conflicts or not _is_usable(generated):
+            continue
+        if entry.kind == 'hotspot':
+            model['hotspots'][entry.index]['audioDescription'] = str(generated)
+        else:
+            model['map_description'] = str(generated)

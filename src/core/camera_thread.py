@@ -30,6 +30,8 @@ class ThreadedCamera:
         self.cap = cap
         self.ret = False
         self.frame = None
+        self.sequence = 0
+        self.captured = 0.0
         self.stopped = False
         self.lock = threading.Lock()
         self.target_fps = None
@@ -59,10 +61,13 @@ class ThreadedCamera:
         while not self.stopped:
             loop_start = time.time()
             ret, frame = self.cap.read()
+            captured = time.monotonic()
 
             with self.lock:
                 self.ret = ret
                 self.frame = frame
+                self.sequence += 1
+                self.captured = captured
 
                 # Update FPS tracking
                 self.frame_count += 1
@@ -82,6 +87,12 @@ class ThreadedCamera:
             else:
                 time.sleep(0.005)
     
+    def read_stamped(self):
+        """The sequence belongs to the capture, even when read twice."""
+        with self.lock:
+            frame = None if self.frame is None else self.frame.copy()
+            return self.ret, frame, self.sequence, self.captured
+
     def read(self):
         """
         Get the latest frame (non-blocking).

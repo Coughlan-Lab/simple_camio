@@ -63,6 +63,7 @@ import time
 import logging
 from google.protobuf.json_format import MessageToDict
 from src.config import GestureDetectorConfig, MediaPipeConfig, TapDetectionConfig
+from src.config import InteractionConfig
 from src.tap_classifier import TapClassifier
 from src.tap_classifier.tap_data_collector import create_collector_from_config
 
@@ -426,31 +427,25 @@ class PoseDetectorMP:
                 hand_landmarks, 8, orig_w, orig_h, H
             )
             
-            # Update index position (first hand only)
-            if index_pos is None:
-                index_pos = self._compute_normalized_position(position)
-            
-            # Update movement status
-            if movement_status != 'double_tap':
-                movement_status = self._update_movement_status(
-                    hand_landmarks, is_pointing, index_pos, position, movement_status
-                )
-            
+            candidate = self._compute_normalized_position(position)
+            status = self._update_movement_status(
+                hand_landmarks, is_pointing, candidate, position, None)
+            if is_two_finger_pose(finger_extension_ratios(hand_landmarks, orig_w, orig_h)):
+                status = 'two_finger'
+
             # Detect taps (single and double)
             tap_detected = self._detect_taps(
                 hand_landmarks, hand_key, is_pointing, pos_x, pos_y,
                 orig_w, orig_h, draw, img_out
             )
             
-            # Double tap overrides other statuses
             if tap_detected:
-                movement_status = 'double_tap'
-                break
-
-            # The first hand's two-finger pose asks for the zone's details.
-            if h == 0 and is_two_finger_pose(
-                    finger_extension_ratios(hand_landmarks, orig_w, orig_h)):
-                movement_status = 'two_finger'
+                self.selected_hand = hand_key
+                return candidate, 'double_tap'
+            priority = {None: 0, 'moving': 1, 'pointing': 2, 'two_finger': 3}
+            if priority[status] > priority[movement_status]:
+                self.selected_hand = hand_key
+                index_pos, movement_status = candidate, status
 
         return index_pos, movement_status
     
@@ -616,7 +611,7 @@ class PoseDetectorMP:
         """
         try:
             # Get current frame data
-            now = time.time()
+            now = getattr(self, 'captured_at', None) or time.monotonic()
             lm8_z = float(hand_landmarks.landmark[8].z)
             angle_deg = self._compute_finger_flexion_angle(hand_landmarks, width, height)
 
@@ -1656,9 +1651,8 @@ class PoseDetectorMPEnhanced(PoseDetectorMP):
             
             # Get index position
             pos_x, pos_y, position = self._get_finger_position(hand_landmarks, 8, orig_w, orig_h, H)
-            if index_pos is None:
-                index_pos = np.array([position[0] / position[2], position[1] / position[2], 0.0], dtype=float)
-            
+            candidate = self._compute_normalized_position(position)
+
             # Compute enhanced signals
             signals = self._compute_enhanced_signals(hand_landmarks, orig_w, orig_h)
             
@@ -1672,13 +1666,14 @@ class PoseDetectorMPEnhanced(PoseDetectorMP):
                 thresholds, draw, img_out
             )
             
-            # Update status
             if tap_detected:
-                movement_status = 'double_tap'
-                break
-            elif movement_status != 'double_tap':
+                self.selected_hand = hand_key
+                return candidate, 'double_tap'
+            if index_pos is None or (is_pointing and movement_status != 'pointing'):
+                self.selected_hand = hand_key
+                index_pos = candidate
                 movement_status = 'pointing' if is_pointing else 'moving'
-        
+
         return index_pos, movement_status
     
     def _extract_hand_metadata(self, results, h_idx):
@@ -1742,7 +1737,7 @@ class PoseDetectorMPEnhanced(PoseDetectorMP):
         Returns:
             bool: True if double tap detected
         """
-        now = time.time()
+        now = getattr(self, 'captured_at', None) or time.monotonic()
         
         # Get or create enhanced state
         st = self._get_plus_state(
@@ -1898,6 +1893,11 @@ class PoseDetectorMPEnhanced(PoseDetectorMP):
         else:
             final_status = base_status or enhanced_status
         
+        # Use the coordinates of the hand that won the gesture priority.
+        self.used_base = base_status == final_status and base_index_pos is not None
+        if self.used_base:
+            final_pos = base_index_pos
+
         # Choose output image
         final_img = img_out if (draw and img_out is not None) else base_img
         
@@ -2428,6 +2428,15 @@ class CombinedPoseDetector:
         """
         return self.enh.data_collector if hasattr(self.enh, 'data_collector') else self.base.data_collector
 
+    def begin_frame(self, captured, reset):
+        """Called only on the pose thread, before any tap histories advance."""
+        for detector in (self.base, self.enh):
+            detector.captured_at = captured
+            detector.selected_hand = None
+        if reset or captured - getattr(self, 'missing_since', captured) >= InteractionConfig.HAND_LOSS_GRACE_SECONDS:
+            self.base._tap_state.clear()
+            self.enh._tap_state_plus.clear()
+
     def detect(self, image, H, _, processing_scale=0.5, draw=False):
         """
         Run base pass, then run enhanced with its outputs and fuse results.
@@ -2462,6 +2471,12 @@ class CombinedPoseDetector:
         # Run enhanced detector with drawing enabled
         outputs = self.enh.detect(image, H, _, processing_scale, draw,
                                   base_outputs=base_outputs, mp_results=mp_results)
+        winner = self.base if getattr(self.enh, 'used_base', False) else self.enh
+        self.selected_hand = getattr(winner, 'selected_hand', None)
+        if outputs[0] is None:
+            self.missing_since = getattr(self, 'missing_since', getattr(self.base, 'captured_at', 0))
+        else:
+            self.__dict__.pop('missing_since', None)
         if self.recorder is not None and mp_results[0] is not None:
             try:
                 self.recorder.record(self.base, self.enh, mp_results, outputs[1])

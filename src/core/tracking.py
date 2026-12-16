@@ -33,3 +33,35 @@ class TrackingSnapshot:
     age: int = 0
     status_text: str = "SEARCHING FOR MAP"
     detect_generation: int = 0
+    flipped: bool = False
+
+    @property
+    def context(self):
+        if self.tracking and self.H is not None:
+            return self.detect_generation, self.flipped
+        return None
+
+
+@dataclass(frozen=True)
+class FrameStamp:
+    number: int
+    captured: float
+    flipped: bool
+    context: Optional[tuple]
+    max_age: float
+
+    def fresh(self, now):
+        return 0 <= now - self.captured <= self.max_age
+
+
+@dataclass(frozen=True)
+class Observation:
+    stamp: FrameStamp
+    location: Any
+    status: Optional[str]
+    image: Any
+    hand: Optional[str] = None
+
+    def usable(self, snapshot, now):
+        return (snapshot.context is not None and self.stamp.context == snapshot.context
+                and snapshot.flipped == self.stamp.flipped and self.stamp.fresh(now))

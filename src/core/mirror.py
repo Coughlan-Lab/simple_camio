@@ -40,9 +40,14 @@ class MirrorState:
     def decided(self):
         return self.flip is not None
 
+    def orient(self, frame):
+        # Sample once. SIFT can settle auto mode during the OpenCV call.
+        flipped = bool(self.flip)
+        return (cv.flip(frame, 1) if flipped else frame), flipped
+
     def apply(self, frame):
         """Return the frame as the rest of the system should see it."""
-        return cv.flip(frame, 1) if self.flip else frame
+        return self.orient(frame)[0]
 
     def decide(self, plain_matches, flipped_matches):
         """

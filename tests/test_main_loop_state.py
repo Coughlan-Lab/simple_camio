@@ -25,7 +25,7 @@ def _sleep_state(idle_seconds):
     return {
         'active': False,
         'target_fps': None,
-        'last_activity_ts': time.time() - idle_seconds,
+        'last_activity_ts': time.monotonic() - idle_seconds,
     }
 
 
@@ -95,7 +95,7 @@ def test_an_untracked_map_never_sleeps(snapshot):
 
 def test_an_untracked_map_keeps_resetting_the_idle_timer():
     """Otherwise the app would drop straight to sleep the moment it locks on."""
-    before = time.time() - (CameraConfig.SLEEP_AFTER_SECONDS + 5)
+    before = time.monotonic() - (CameraConfig.SLEEP_AFTER_SECONDS + 5)
     state = _sleep_state(CameraConfig.SLEEP_AFTER_SECONDS + 5)
 
     result = simple_camio.update_sleep_mode(

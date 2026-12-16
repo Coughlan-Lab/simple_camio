@@ -102,7 +102,7 @@ def test_the_main_loop_asks_for_details_like_a_double_tap():
     )
     state = {'was_detected': True, 'description_played': True, 'first_detected_ts': 1.0,
              'missing_since': 0.0,
-             'two_finger': {'zone': 7, 'since': time.time() - HOLD - 0.1, 'seen': time.time(), 'played': False}}
+             'two_finger': {'zone': 7, 'count': 2, 'since': time.monotonic() - HOLD - 0.1, 'seen': time.monotonic(), 'played': False}}
     simple_camio.process_gestures_and_audio([1.0, 1.0, 0.0], 'two_finger', components, 0.0, worker, state)
     assert [(c.command_type, c.params) for c in commands] == [
         ('play_zone', {'zone_id': 7, 'gesture_status': 'double_tap'})]

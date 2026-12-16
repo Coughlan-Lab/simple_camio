@@ -13,7 +13,7 @@ import logging
 from src.config import WorkerConfig, SIFTConfig, CameraConfig
 from src.core.mirror import MirrorState
 from src.core.utils import normalize_gesture_location
-from src.core.tracking import TrackingSnapshot
+from src.core.tracking import TrackingSnapshot, Observation
 
 logger = logging.getLogger(__name__)
 
@@ -213,6 +213,8 @@ class PoseWorker(threading.Thread):
         self.in_queue = in_queue
         self.lock = lock
         self.processing_scale = processing_scale
+        self.observation = None
+        self.previous_stamp = None
         self.latest = (None, None, None)  # (gesture_loc, status, annotated_image)
         self.running = True
         self.stop_event = stop_event
@@ -223,7 +225,18 @@ class PoseWorker(threading.Thread):
         """Main worker loop - processes frames from queue."""
         while self.running and (self.stop_event is None or not self.stop_event.is_set()):
             try:
-                frame, H = self.in_queue.get(timeout=WorkerConfig.QUEUE_TIMEOUT)
+                frame, H, *metadata = self.in_queue.get(timeout=WorkerConfig.QUEUE_TIMEOUT)
+                stamp = metadata[0] if metadata else None
+                if stamp:
+                    previous = self.previous_stamp
+                    if (stamp.context is None or not stamp.fresh(time.monotonic())
+                            or (previous and stamp.number <= previous.number)):
+                        continue
+                    reset = (not previous or previous.context != stamp.context
+                             or stamp.captured - previous.captured > 0.75)
+                    if hasattr(self.pose_detector, 'begin_frame'):
+                        self.pose_detector.begin_frame(stamp.captured, reset)
+                    self.previous_stamp = stamp
             except queue.Empty:
                 continue
 
@@ -242,6 +255,9 @@ class PoseWorker(threading.Thread):
             # Update latest results with thread-safe lock
             with self.lock:
                 self.latest = (gesture_loc, gesture_status, annotated)
+                if stamp:
+                    self.observation = Observation(
+                        stamp, *self.latest, getattr(self.pose_detector, 'selected_hand', None))
 
     def stop(self):
         """Signal the worker to stop and exit."""
@@ -309,9 +325,14 @@ class SIFTWorker(threading.Thread):
                 continue
 
             try:
+                if isinstance(frame, tuple):
+                    frame, stamp = frame
+                    if stamp.flipped != bool(self.mirror.flip) or not stamp.fresh(time.monotonic()):
+                        continue
+                frame = self._settle_mirror(frame)
                 # If tracking is good and no force flag, do periodic validation
                 if (not self.sift_detector.requires_homography) and (not self.force_redetect):
-                    now = time.time()
+                    now = time.monotonic()
                     if now - self._last_validation_ts >= self.validate_interval:
                         self._last_validation_ts = now
                         # Thresholds default to SIFTConfig.VALIDATION_MIN_MATCHES
@@ -321,12 +342,13 @@ class SIFTWorker(threading.Thread):
                             # Mark stale and proceed to re-detection
                             self.sift_detector.requires_homography = True
                             self.sift_detector.last_rect_pts = None
+                            self.sift_detector.H = None
+                            self._publish()
                         else:
                             self._publish()
                             continue
 
                 # Need to detect/re-detect homography
-                frame = self._settle_mirror(frame)
                 detected = False
                 attempts = self._prepare_detection_attempts(frame)
 
@@ -379,7 +401,7 @@ class SIFTWorker(threading.Thread):
         """
         if self.mirror.decided:
             return frame
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_mirror_check_ts < WorkerConfig.MIRROR_CHECK_INTERVAL:
             return frame
         self._last_mirror_check_ts = now
@@ -392,6 +414,11 @@ class SIFTWorker(threading.Thread):
             return frame
         logger.debug(f"Mirror check: as captured {plain_n}, flipped {flipped_n}")
         if self.mirror.decide(plain_n, flipped_n) and self.mirror.flip:
+            detector = self.sift_detector
+            detector.H = detector.last_rect_pts = None
+            detector.requires_homography = True
+            self.force_redetect = True
+            self._publish()
             return flipped
         return frame
 
@@ -442,8 +469,9 @@ class SIFTWorker(threading.Thread):
             d.homography_updated = False
 
         snapshot = TrackingSnapshot(
-            H=d.H,
-            rect_pts=d.last_rect_pts,
+            H=None if d.requires_homography else d.H,
+            flipped=bool(self.mirror.flip),
+            rect_pts=None if d.requires_homography else d.last_rect_pts,
             tracking=not d.requires_homography,
             age=d.frames_since_last_detection,
             status_text=d.get_tracking_status(),

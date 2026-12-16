@@ -34,7 +34,7 @@ def _hand_state(missing_for=None):
         'was_detected': True,
         'description_played': True,
         'first_detected_ts': 100.0,
-        'missing_since': 0.0 if missing_for is None else time.time() - missing_for,
+        'missing_since': 0.0 if missing_for is None else time.monotonic() - missing_for,
     }
 
 
@@ -215,14 +215,14 @@ def test_a_double_tap_on_the_background_uses_the_zone_the_finger_just_left():
 
 def test_an_old_zone_is_not_reused_by_a_double_tap():
     state = _hand_state()
-    state['last_zone'] = (7, time.time() - InteractionConfig.DOUBLE_TAP_ZONE_MEMORY_SECONDS - 1)
+    state['last_zone'] = (7, time.monotonic() - InteractionConfig.DOUBLE_TAP_ZONE_MEMORY_SECONDS - 1)
 
     assert _double_tap_zone(state, _components([16777215])) == [16777215]
 
 
 def test_a_hand_that_left_forgets_its_zone():
     state = _hand_state(missing_for=GRACE + 0.1)
-    state['last_zone'] = (7, time.time())
+    state['last_zone'] = (7, time.monotonic())
 
     simple_camio.mark_hand_missing(state, FakeAudioWorker())
 

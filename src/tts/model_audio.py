@@ -5,6 +5,8 @@ Knows the shape of a model JSON and nothing else: no Piper, no audio backends, n
 file formatting. That keeps it testable with a plain dict.
 """
 
+import struct
+import wave
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,24 +75,38 @@ def detail_path(audio_path, subdir=None):
     generated = generated_path(audio_path, subdir)
     return generated.with_name(generated.stem + DETAIL_SUFFIX + '.wav')
 
-#: Minimum size of a real WAV file (the RIFF/fmt header alone is this big).
-#: piper creates its --output_file immediately at 0 bytes and fills it only
-#: when synthesis completes, so a run interrupted by a power cut or
-#: `systemctl stop` can leave a file this small sitting at a path a caller
-#: would otherwise treat as "already generated".
-MIN_VALID_WAV_BYTES = 44
-
-
-def _is_usable(path):
-    """
-    Whether an existing path is large enough to be real audio.
-
-    Anything smaller is a stub left behind by an interrupted synthesis, not a
-    playable clip, and must be treated the same as a missing file so the next
-    run regenerates it instead of leaving the zone silent forever.
-    """
+def valid_wav(path):
+    """Check PCM metadata and declared chunk bounds without loading a clip into RAM."""
     try:
-        return path.is_file() and path.stat().st_size >= MIN_VALID_WAV_BYTES
+        with Path(path).open('rb') as stream:
+            length = stream.seek(0, 2)
+            stream.seek(0)
+            riff, size, kind = struct.unpack('<4sI4s', stream.read(12))
+            if riff != b'RIFF' or kind != b'WAVE' or size + 8 > length:
+                return False
+            while stream.tell() + 8 <= size + 8:
+                name, count = struct.unpack('<4sI', stream.read(8))
+                if stream.tell() + count > size + 8:
+                    return False
+                if name == b'data':
+                    break
+                stream.seek(count + count % 2, 1)
+            else:
+                return False
+            stream.seek(0)
+            with wave.open(stream, 'rb') as clip:
+                width = clip.getnchannels() * clip.getsampwidth()
+                return (clip.getframerate() > 0 and clip.getnframes() > 0
+                        and clip.getnframes() * width == count)
+    except (OSError, EOFError, ValueError, struct.error, wave.Error):
+        return False
+
+
+def usable(path):
+    path = Path(path)
+    try:
+        return path.is_file() and (valid_wav(path) if path.suffix.lower() == '.wav'
+                                   else path.stat().st_size > 0)
     except OSError:
         return False
 
@@ -101,9 +117,7 @@ def output_path(entry, subdir=None):
 
     A hotspot keeps its source file's basename, so each generated clip stays
     traceable to the recording it replaces. The map description gets a fixed name
-    instead: two of the three real models point map_description at the same file as
-    one of their hotspots, and deriving from that basename would send two different
-    texts to one output file.
+    because older models sometimes share the source path with a hotspot.
     """
     if entry.kind == 'hotspot':
         return generated_path(entry.audio_path, subdir)
@@ -163,16 +177,15 @@ def pending(entries, *, force=False, subdir=None):
     The entries that need synthesizing.
 
     Skips anything with no text or no path. Reuses either the named recording
-    or its generated output when usable, unless force is set. A file too small
-    to be a valid WAV is treated as missing (see MIN_VALID_WAV_BYTES), so damage from
-    an interrupted run self-heals on the next call.
+    or its generated output when usable, unless force is set. Invalid WAVs
+    count as missing so interrupted runs self-heal on the next call.
     """
     result = []
     for entry in entries:
         if not entry.text or not entry.audio_path:
             continue
-        if force or not (_is_usable(Path(entry.audio_path))
-                         or _is_usable(output_path(entry, subdir))):
+        if force or not (usable(Path(entry.audio_path))
+                         or usable(output_path(entry, subdir))):
             result.append(entry)
     return result
 
@@ -190,7 +203,7 @@ def conflicting_outputs(entries):
         if not entry.audio_path:
             continue
         source = Path(entry.audio_path)
-        if _is_usable(source):
+        if usable(source):
             claims[source] += 1
         else:
             target = output_path(entry)
@@ -206,10 +219,10 @@ def use_generated_audio(model):
     for entry in entries:
         if entry.kind == 'detail':
             continue  # already named at its generated destination
-        if not entry.audio_path or _is_usable(Path(entry.audio_path)):
+        if not entry.audio_path or usable(Path(entry.audio_path)):
             continue
         generated = output_path(entry)
-        if generated in conflicts or not _is_usable(generated):
+        if generated in conflicts or not usable(generated):
             continue
         if entry.kind == 'hotspot':
             model['hotspots'][entry.index]['audioDescription'] = str(generated)

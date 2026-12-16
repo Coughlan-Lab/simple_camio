@@ -11,7 +11,7 @@ import argparse
 import json
 import logging
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from src.tts import engine, json_edit, model_audio
 from src.map_reader import resolve_model, planned_path
@@ -35,8 +35,8 @@ def generate_for_model(model_path, *, force=False, voice=None, voices_dir=None,
     model_path = Path(model_path).resolve()
     raw = model_path.read_text(encoding='utf-8')
     document = json.loads(raw)
-    original_model = document['model']
     model = resolve_model(document, model_path)
+    original_model = document['model']
 
     entries = model_audio.narration_entries(model)
     for entry in entries:
@@ -59,6 +59,10 @@ def generate_for_model(model_path, *, force=False, voice=None, voices_dir=None,
     # A collision here would silently give a zone the wrong narration, so refuse
     # rather than let the last writer win.
     outputs = [job.output_path for job in jobs]
+    protected = {Path(e.audio_path) for e in entries if e not in todo}
+    if protected.intersection(outputs):
+        logger.error('A generated path belongs to another recording')
+        return len(jobs)
     if len(outputs) != len(set(outputs)):
         duplicates = {p for p in outputs if outputs.count(p) > 1}
         for path in sorted(duplicates):
@@ -96,8 +100,13 @@ def generate_for_model(model_path, *, force=False, voice=None, voices_dir=None,
         stored_output = model_audio.output_path(stored_entry)
         # Keep the maker's models/<name>/... strings when they already describe
         # the generated output. Only actual format/directory changes need edits.
-        new_path = (str(stored_output) if planned_path(str(stored_output), model_path) == job.output_path
-                    else job.output_path.relative_to(model_path.parent).as_posix())
+        portable = not (Path(old_path).is_absolute() or PureWindowsPath(old_path).is_absolute())
+        if portable and planned_path(old_path, model_path) == job.output_path:
+            continue
+        if portable and planned_path(str(stored_output), model_path) == job.output_path:
+            new_path = stored_output.as_posix()
+        else:
+            new_path = job.output_path.relative_to(model_path.parent).as_posix()
         if new_path == old_path:
             continue
         text = json_edit.replace_string_value(text, key, old_path, new_path)
@@ -134,10 +143,13 @@ def main(argv=None):
                         help='Override TTSConfig.PIPER_BIN')
     args = parser.parse_args(argv)
 
-    failed = generate_for_model(
-        args.input1, force=args.force, voice=args.voice,
-        voices_dir=args.voices_dir, piper_bin=args.piper_bin,
-    )
+    try:
+        failed = generate_for_model(
+            args.input1, force=args.force, voice=args.voice,
+            voices_dir=args.voices_dir, piper_bin=args.piper_bin)
+    except (ValueError, OSError, json_edit.JsonEditError) as error:
+        logger.error('Cannot generate narration: %s', error)
+        return 1
     if failed:
         logger.error(f'{failed} entr{"y" if failed == 1 else "ies"} failed')
         return 1

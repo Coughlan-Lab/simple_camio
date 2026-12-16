@@ -3,6 +3,7 @@
 import json
 import shutil
 from pathlib import Path
+from tests.wav_data import WAV
 
 import pytest
 
@@ -216,7 +217,7 @@ def test_existing_recording_is_preserved_unless_forced(
         tmp_path, stub_piper, stub_voice, force):
     recording = tmp_path / 'Recordings/zone-1.wav'
     recording.parent.mkdir()
-    original_recording = b'original recording' * 10
+    original_recording = WAV
     recording.write_bytes(original_recording)
     path = tmp_path / 'model.json'
     path.write_text(json.dumps({'model': {'hotspots': [
@@ -235,7 +236,7 @@ def test_existing_recording_is_preserved_unless_forced(
 
 def test_generation_reuses_legacy_description_without_text(tmp_path, stub_piper, stub_voice):
     recording = tmp_path / 'description.wav'
-    original = b'original description' * 10
+    original = WAV
     recording.write_bytes(original)
     path = tmp_path / 'model.json'
     path.write_text(json.dumps({'model': {'hotspots': [],
@@ -251,7 +252,7 @@ def test_existing_generated_zone_does_not_replace_missing_overview(
         tmp_path, stub_piper, stub_voice):
     zone = tmp_path / 'Audio/tts/shared.wav'
     zone.parent.mkdir(parents=True)
-    original_zone = b'existing zone recording' * 10
+    original_zone = WAV
     zone.write_bytes(original_zone)
     path = tmp_path / 'model.json'
     path.write_text(json.dumps({'model': {
@@ -261,7 +262,7 @@ def test_existing_generated_zone_does_not_replace_missing_overview(
     assert _run(path, stub_piper, stub_voice) == 0
     overview = zone.parent / 'map_description.wav'
     assert overview.is_file()
-    assert overview.with_suffix('.wav.tmp.txt').read_text(encoding='utf-8') == 'опис карти'
+    assert next(overview.parent.glob('map_description.wav.*.tmp.txt')).read_text(encoding='utf-8') == 'опис карти'
     assert zone.read_bytes() == original_zone
     before = path.read_bytes()
     assert _run(path, stub_piper, stub_voice) == 0

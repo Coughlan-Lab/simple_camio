@@ -7,7 +7,9 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import unicodedata
-import wave
+import math
+
+from src.tts import model_audio
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 SHARED_AUDIO = ('blipsound', 'welcome_message', 'goodbye_message', 'heartbeat', 'crickets')
@@ -38,6 +40,12 @@ def local_paths(value, model_file):
     indices = [i for i, part in enumerate(path.parts) if part == 'models']
     if indices and indices[-1] + 2 < len(path.parts):
         candidates.append(base.joinpath(*path.parts[indices[-1] + 2:]))
+    if absolute and not candidates:
+        # A copied standalone model may still contain the author's device path.
+        for i, part in enumerate(path.parts[:-1]):
+            if part.casefold() in ('audio', 'sound', 'tts'):
+                candidates.append(base.joinpath(*path.parts[i:]))
+                break
     if not absolute:
         candidates.append(base.joinpath(*path.parts))
     candidates.append(base / path.name)
@@ -97,14 +105,24 @@ def resolve_model(document, model_file, app_root=APP_ROOT):
     model = copy.deepcopy(document['model'])
     source = Path(model_file).resolve()
     base = source.parent
+    scale = model.get('pixels_per_cm', 1)
+    if type(scale) not in (int, float) or not 0 < scale < math.inf:
+        raise ValueError('pixels_per_cm must be a positive number')
     hotspots = model.get('hotspots', [])
     if not isinstance(hotspots, list) or not all(isinstance(h, dict) for h in hotspots):
         raise ValueError('hotspots must be an array of objects')
     for hotspot in hotspots:
-        if not isinstance(hotspot.get('textDescription', ''), str):
+        if not isinstance(hotspot.setdefault('textDescription', ''), str):
             raise ValueError('Zone textDescription must be a string')
         if hotspot.get('audioDescription') is not None and not isinstance(hotspot['audioDescription'], str):
             raise ValueError('Zone audioDescription must be a string')
+        if not isinstance(hotspot.get('detailText', ''), str):
+            raise ValueError('detailText must be a string')
+        if 'detailAudio' in hotspot:
+            detail = planned_path(hotspot['detailAudio'], source)
+            if detail.suffix.lower() != '.wav':
+                raise ValueError('Expected a WAV detailAudio path')
+            hotspot['detailAudio'] = str(detail)
     for field in ('map_description', 'mapDescriptionText'):
         if model.get(field) is not None and not isinstance(model[field], str):
             raise ValueError(f'{field} must be a string')
@@ -115,12 +133,12 @@ def resolve_model(document, model_file, app_root=APP_ROOT):
         nonlocal audio_files
         if value:
             for path in local_paths(value, source):
-                if path.is_file():
+                if model_audio.usable(path):
                     return path
-        if generated is not None and generated.is_file():
+        if generated is not None and model_audio.usable(generated):
             return _inside(base, generated)
         if audio_files is None:
-            audio_files = [p for p in base.rglob('*') if p.is_file() and p.suffix.lower() in AUDIO_SUFFIXES]
+            audio_files = [p for p in base.rglob('*') if p.suffix.lower() in AUDIO_SUFFIXES and model_audio.usable(p)]
         stem = PurePosixPath(value.replace('\\', '/')).stem.casefold() if value else ''
         matches = [p for p in audio_files if stem and p.stem.casefold() == stem
                    and p.resolve() not in exclude]
@@ -144,6 +162,8 @@ def resolve_model(document, model_file, app_root=APP_ROOT):
             path = Path(value.replace('\\', '/')).expanduser()
             if not path.is_absolute() and '..' in path.parts:
                 raise ValueError(f'Invalid shared audio path: {value}')
+            if path.is_absolute() and not path.is_file() and path.parent.name == 'MP3':
+                path = Path('MP3') / path.name
             model[field] = str((path if path.is_absolute() else Path(app_root) / path).resolve())
 
     identities = set()
@@ -167,17 +187,19 @@ def resolve_model(document, model_file, app_root=APP_ROOT):
 
     # Check original destinations before filename fallback can merge two missing
     # sources into one existing generated clip. Explicit shared recordings stay valid.
-    from src.tts import model_audio
 
     if model.get('map_description'):
         model['map_description'] = str(planned_path(model['map_description'], source))
     entries = model_audio.narration_entries(model)
+    for entry in entries:
+        _inside(base, model_audio.output_path(entry))
     conflicts = model_audio.conflicting_outputs(entries)
     if conflicts:
         raise ValueError('Conflicting narration outputs: ' + ', '.join(str(p) for p in sorted(conflicts)))
 
-    for hotspot in hotspots:
-        found = audio(hotspot['audioDescription'], hotspot.get('textDescription'))
+    for hotspot, entry in zip(hotspots, entries):
+        found = audio(hotspot['audioDescription'], hotspot.get('textDescription'),
+                      generated=model_audio.output_path(entry))
         if found is not None:
             hotspot['audioDescription'] = str(found)
 
@@ -195,6 +217,15 @@ def resolve_model(document, model_file, app_root=APP_ROOT):
     else:
         model.pop('map_description', None)
     attach_details(model, source)
+    final = model_audio.narration_entries(model)
+    conflicts = model_audio.conflicting_outputs(final)
+    destinations = Counter(_inside(base, model_audio.output_path(e)) for e in final)
+    for entry in final:
+        target = model_audio.output_path(entry)
+        if entry.kind == 'detail' and destinations[target.resolve()] > 1:
+            conflicts.add(target)
+    if conflicts:
+        raise ValueError('Conflicting narration outputs: ' + ', '.join(map(str, sorted(conflicts))))
     return model
 
 
@@ -210,9 +241,9 @@ def attach_details(model, model_file):
     The file maps a zone label (or zone ID) to a sentence spoken on a double tap:
     {"Сонце": "..."}. The maker export itself stays unchanged.
     """
-    from src.tts import model_audio
 
     path = details_file(Path(model_file).resolve())
+    _inside(path.parent, path)
     if not path.is_file():
         return
     try:
@@ -227,8 +258,9 @@ def attach_details(model, model_file):
     for key, text in details.items():
         if not text.strip():
             continue
-        matches = [h for h in hotspots
-                   if h.get('id') == key or _label(h.get('textDescription')) == _label(key)]
+        matches = [h for h in hotspots if h.get('id') == key]
+        if not matches:
+            matches = [h for h in hotspots if _label(h.get('textDescription')) == _label(key)]
         if not matches:
             raise ValueError(f'{path.name}: no zone named {key!r}')
         if len(matches) > 1:
@@ -239,6 +271,19 @@ def attach_details(model, model_file):
         hotspot['detailText'] = text.strip()
         hotspot['detailAudio'] = str(_inside(path.parent.resolve(),
                                              model_audio.detail_path(hotspot['audioDescription'])))
+
+
+def _zone_colors(model):
+    declared = set()
+    for hotspot in model.get('hotspots', []):
+        color = hotspot.get('color')
+        if not isinstance(color, list) or len(color) != 3 or any(type(c) is not int or not 0 <= c <= 255 for c in color):
+            raise ValueError('Hotspot color must be an RGB integer triple')
+        packed = (color[0] << 16) | (color[1] << 8) | color[2]
+        if packed in declared:
+            raise ValueError('Duplicate hotspot color')
+        declared.add(packed)
+    return declared
 
 
 def validate_images(model, strict=False):
@@ -256,15 +301,7 @@ def validate_images(model, strict=False):
             raise ValueError(f'{field}: missing or unsupported image: {model[field]}; use PNG or JPEG')
     if mask.shape[:2] != template.shape[:2]:
         raise ValueError(f'Mask size {mask.shape[:2]} differs from template size {template.shape[:2]}')
-    declared = set()
-    for hotspot in model.get('hotspots', []):
-        color = hotspot.get('color')
-        if not isinstance(color, list) or len(color) != 3 or any(type(c) is not int or not 0 <= c <= 255 for c in color):
-            raise ValueError('Hotspot color must be an RGB integer triple')
-        packed = (color[0] << 16) | (color[1] << 8) | color[2]
-        if packed in declared:
-            raise ValueError('Duplicate hotspot color')
-        declared.add(packed)
+    declared = _zone_colors(model)
     if strict:
         present = set()
         for start in range(0, mask.shape[0], 128):
@@ -288,6 +325,8 @@ def read_map(filename, app_root=APP_ROOT):
         # have anti-aliased fringes and retain their previous behavior.
         if _has_zone_ids(model) and ('filename' in model or 'template_image' in model):
             validate_images(model, strict=True)
+        else:
+            _zone_colors(model)
     return model
 
 
@@ -300,7 +339,7 @@ def main():
         model = read_map(args.input1)
         validate_images(model, strict=True)
         problems = [f'Missing shared sound: {model[field]}' for field in SHARED_AUDIO
-                    if model.get(field) and not Path(model[field]).is_file()]
+                    if model.get(field) and not model_audio.usable(model[field])]
         paths = [h['audioDescription'] for h in model.get('hotspots', [])]
         paths += [h['detailAudio'] for h in model.get('hotspots', []) if h.get('detailAudio')]
         if model.get('map_description'):
@@ -309,14 +348,8 @@ def main():
             if not Path(path).is_file():
                 if not args.allow_missing_audio:
                     problems.append(f'Missing narration: {path}')
-            elif Path(path).suffix.lower() == '.wav':
-                try:
-                    with wave.open(path, 'rb') as clip:
-                        size = clip.getnchannels() * clip.getsampwidth()
-                        if clip.getnframes() == 0 or len(clip.readframes(1)) != size:
-                            problems.append(f'Empty WAV: {path}')
-                except (OSError, wave.Error, EOFError):
-                    problems.append(f'Invalid WAV: {path}')
+            elif not model_audio.usable(path):
+                problems.append(f'Invalid narration: {path}')
         for problem in problems:
             print(problem)
         if problems:

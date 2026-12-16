@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from tests.wav_data import WAV
 
 from src.tts import model_audio
 
@@ -56,7 +57,7 @@ def test_pending_skips_entries_with_no_text():
 def test_pending_skips_output_that_already_exists(tmp_path):
     target = tmp_path / 'audio' / 'tts' / 'one.wav'
     target.parent.mkdir(parents=True)
-    target.write_bytes(b'a real clip, well past the minimum valid WAV size')
+    target.write_bytes(WAV)
     entries = [model_audio.NarrationEntry(
         'hotspot', 0, 'Хрещатик', str(tmp_path / 'audio' / 'one.mp3'))]
     assert model_audio.pending(entries) == []
@@ -65,7 +66,7 @@ def test_pending_skips_output_that_already_exists(tmp_path):
 def test_force_includes_output_that_already_exists(tmp_path):
     target = tmp_path / 'audio' / 'tts' / 'one.wav'
     target.parent.mkdir(parents=True)
-    target.write_bytes(b'a real clip, well past the minimum valid WAV size')
+    target.write_bytes(WAV)
     entries = [model_audio.NarrationEntry(
         'hotspot', 0, 'Хрещатик', str(tmp_path / 'audio' / 'one.mp3'))]
     assert len(model_audio.pending(entries, force=True)) == 1

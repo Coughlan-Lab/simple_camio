@@ -3,8 +3,8 @@ Piper text-to-speech, wrapped as a subprocess.
 
 The only module in the project that knows Piper exists; everything else asks it
 for WAV files. Piper runs as a subprocess rather than through its Python API so
-its ONNX runtime never shares a process with MediaPipe, and so a GPL-3.0
-dependency stays at arm's length behind a process boundary.
+its ONNX runtime runs independently of MediaPipe. See docs/tts-setup.md
+for distribution and licensing considerations.
 """
 
 import logging
@@ -12,10 +12,13 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from src.config import TTSConfig
+from src.tts.model_audio import valid_wav
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +70,7 @@ def resolve_piper(piper_bin=None):
     candidate = piper_bin or TTSConfig.PIPER_BIN
     if candidate:
         if Path(candidate).is_file():
-            return str(candidate)
+            return str(Path(candidate).absolute())
         # Also accept a bare command name (e.g. 'piper'), not just a path:
         # TTSConfig.PIPER_BIN or an explicit argument may name something on
         # PATH rather than a file that exists relative to the cwd.
@@ -107,6 +110,8 @@ def resolve_voice(voice=None, voices_dir=None):
     """
     voice = voice or TTSConfig.VOICE
     directory = Path(voices_dir or TTSConfig.VOICES_DIR)
+    if voices_dir is None and not directory.is_absolute() and not directory.is_dir():
+        directory = Path(__file__).resolve().parents[2] / directory
     onnx = directory / f'{voice}.onnx'
     config = directory / f'{voice}.onnx.json'
 
@@ -119,7 +124,32 @@ def resolve_voice(voice=None, voices_dir=None):
     return onnx, config
 
 
-def synthesize(jobs, *, piper_bin=None, voice=None, voices_dir=None, progress=None):
+def _run(command, text, cancel):
+    if cancel is None:
+        return subprocess.run(command, input=text, text=True, capture_output=True,
+                              timeout=TTSConfig.TIMEOUT_SECONDS)
+    # Limit concurrent synthesis to one low priority child on Linux.
+    if sys.platform.startswith('linux') and shutil.which('nice'):
+        command = ['nice', '-n', '10', *command]
+    deadline = time.monotonic() + TTSConfig.TIMEOUT_SECONDS
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE, text=True,
+                          env=dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')) as child:
+        try:
+            while not cancel.is_set() and time.monotonic() < deadline:
+                try:
+                    _, error = child.communicate(text, timeout=0.1)
+                    return subprocess.CompletedProcess(command, child.returncode, stderr=error)
+                except subprocess.TimeoutExpired:
+                    text = None  # communicate resumes its buffered input
+            raise subprocess.TimeoutExpired(command, TTSConfig.TIMEOUT_SECONDS)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def synthesize(jobs, *, piper_bin=None, voice=None, voices_dir=None, progress=None, cancel=None):
     """
     Write one WAV file per job, one piper process at a time.
 
@@ -148,39 +178,29 @@ def synthesize(jobs, *, piper_bin=None, voice=None, voices_dir=None, progress=No
 
     succeeded, failed = [], []
     for job in jobs:
-        job.output_path.parent.mkdir(parents=True, exist_ok=True)
-        # piper creates --output_file immediately, at 0 bytes, and only fills it
-        # once synthesis completes. Pointing it at a temporary path and moving
-        # the result into place on success only means a run interrupted by a
-        # power cut or `systemctl stop` can never leave a partial file sitting
-        # at the path callers treat as "this clip is ready".
-        tmp_path = job.output_path.with_name(job.output_path.name + '.tmp')
-        command = [piper, '--model', str(onnx), '--output_file', str(tmp_path)]
+        if cancel is not None and cancel.is_set():
+            break
+        tmp_path = None
         try:
-            result = subprocess.run(
-                command,
-                input=_phonemizable(job.text),
-                text=True,
-                capture_output=True,
-                timeout=TTSConfig.TIMEOUT_SECONDS,
-            )
-        except (OSError, subprocess.TimeoutExpired) as e:
-            logger.error(f"piper failed for {job.output_path.name}: {e}")
-            _discard(tmp_path)
+            job.output_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=job.output_path.parent, delete=False,
+                                             prefix=job.output_path.name + '.', suffix='.tmp') as tmp:
+                tmp_path = Path(tmp.name)
+            command = [piper, '--model', str(onnx), '--output_file', str(tmp_path)]
+            result = _run(command, _phonemizable(job.text), cancel)
+            if result.returncode or not valid_wav(tmp_path):
+                raise ValueError(f'Invalid Piper output (exit {result.returncode}): '
+                                 f'{(result.stderr or "").strip()[:200]}')
+            if cancel is not None and cancel.is_set():
+                break
+            os.replace(tmp_path, job.output_path)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            logger.warning("Cannot synthesize %s: %s", job.output_path, error)
             failed.append(job)
             continue
-
-        if result.returncode != 0 or not tmp_path.is_file():
-            detail = (result.stderr or '').strip()[:200]
-            logger.error(
-                f"piper failed for {job.output_path.name} "
-                f"(exit {result.returncode}): {detail}"
-            )
-            _discard(tmp_path)
-            failed.append(job)
-            continue
-
-        os.replace(tmp_path, job.output_path)
+        finally:
+            if tmp_path is not None:
+                _discard(tmp_path)
         succeeded.append(job)
         if progress:
             progress(len(succeeded) + len(failed), len(jobs), job)
@@ -194,3 +214,5 @@ def _discard(path):
         path.unlink()
     except FileNotFoundError:
         pass
+    except OSError as error:
+        logger.warning("Cannot remove %s: %s", path, error)

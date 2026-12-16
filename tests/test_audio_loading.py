@@ -3,6 +3,7 @@ _load_sound is the single place that turns a path into a playable sound, so it i
 also the single place that has to survive a missing file.
 """
 
+from tests.wav_data import WAV
 import src.audio.audio as audio_module
 from src.audio.audio import ZoneAudioPlayer
 
@@ -26,7 +27,7 @@ def test_empty_path_returns_none(monkeypatch):
 
 def test_no_backend_returns_none_for_a_file_that_exists(monkeypatch, tmp_path):
     real = tmp_path / 'real.wav'
-    real.write_bytes(b'RIFF')
+    real.write_bytes(WAV)
     monkeypatch.setattr(audio_module, 'USE_PYGLET', False)
     monkeypatch.setattr(audio_module, 'USE_PYGAME', False)
     assert _player_without_init()._load_sound(str(real)) is None
@@ -35,7 +36,7 @@ def test_no_backend_returns_none_for_a_file_that_exists(monkeypatch, tmp_path):
 def test_a_backend_that_raises_is_contained(monkeypatch, tmp_path):
     """A corrupt clip must not take the application down."""
     real = tmp_path / 'real.wav'
-    real.write_bytes(b'not really a wav')
+    real.write_bytes(WAV)
 
     class Boom:
         @staticmethod

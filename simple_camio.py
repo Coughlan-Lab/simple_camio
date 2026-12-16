@@ -72,8 +72,8 @@ def initialize_system(model_path, cam_port=None):
         motion_filter = MovementMedianFilter()
         interact = InteractionPolicy2D(model)
         camio_player = ZoneAudioPlayer(model)
-        crickets_player = AmbientSoundPlayer(model['crickets'])
-        heartbeat_player = AmbientSoundPlayer(model['heartbeat'])
+        crickets_player = AmbientSoundPlayer(model.get('crickets'))
+        heartbeat_player = AmbientSoundPlayer(model.get('heartbeat'))
     else:
         logger.error(f"Unknown model type: {model['modelType']}")
         raise ValueError(f"Unsupported model type: {model['modelType']}")
@@ -340,6 +340,7 @@ def process_gestures_and_audio(gesture_loc, gesture_status, components,
             last_double_tap_ts = now
     elif appeared or now - hand_state['first_detected_ts'] < ZONE_AUDIO_COOLDOWN:
         if filtered in player.hotspots:
+            player.previous_zone = filtered
             player.prev_zone_name = player.hotspots[filtered]['textDescription']
         elif appeared:
             player.prev_zone_name = None
@@ -814,6 +815,10 @@ def cleanup(cap, components, workers):
     except Exception as e:
         logger.error(f"Error saving collected tap data: {e}", exc_info=True)
 
+    # Finish pending backend work before the main thread takes over playback.
+    workers.audio_worker.stop()
+    workers.audio_worker.join(timeout=WorkerConfig.THREAD_SHUTDOWN_TIMEOUT)
+
     # Stop all currently playing sounds before goodbye
     stop_all_sounds(components)
     
@@ -856,12 +861,10 @@ def cleanup(cap, components, workers):
     logger.info("Stopping worker threads...")
     workers.pose_worker.stop()
     workers.sift_worker.stop()
-    workers.audio_worker.stop()
 
     # Wait for threads to exit
     workers.pose_worker.join(timeout=WorkerConfig.THREAD_SHUTDOWN_TIMEOUT)
     workers.sift_worker.join(timeout=WorkerConfig.THREAD_SHUTDOWN_TIMEOUT)
-    workers.audio_worker.join(timeout=WorkerConfig.THREAD_SHUTDOWN_TIMEOUT)
 
     # Release camera and close windows
     cap.release()

@@ -107,6 +107,7 @@ class AudioWorker(threading.Thread):
 
         while not self.stop_event.is_set():
             try:
+                self.camio_player.poll_narration()
                 # Wait for command with timeout to allow checking stop_event
                 command = self.command_queue.get(timeout=0.1)
                 self._execute_command(command)

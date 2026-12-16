@@ -1555,7 +1555,7 @@ class PoseDetectorMPEnhanced(PoseDetectorMP):
     def _get_base_outputs(self, base_outputs):
         """
         Get the supplied base detector outputs if available.
-        
+
         Args:
             base_outputs (tuple): (base_index_pos, base_status, base_img) or None
         

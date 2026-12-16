@@ -8,12 +8,7 @@
 # Install with:
 #   uv pip install --python .venv/bin/python -r requirements-tts.txt
 #
-# Needed only to (re)generate narration with `python -m src.tts.generate_audio`,
-# or to let ZoneAudioPlayer synthesize on the fly when a map ships without
-# pre-generated audio (TTSConfig.RUNTIME_FALLBACK). A map with its narration
-# already generated (every map in this repository) runs fully without this -
-# the pre-generated WAVs still play.
-#
-# GPL-3.0-or-later, run as a subprocess (src/tts/engine.py) rather than
-# imported, so the license and its ONNX runtime stay at arm's length.
+# Required for offline generation or optional background synthesis only.
+# Existing audio plays without Piper. Generated WAVs are excluded from Git.
+# GPL-3.0-or-later. See docs/tts-setup.md before redistribution.
 piper-tts>=1.7.0,<2.0

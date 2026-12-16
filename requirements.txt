@@ -20,8 +20,5 @@ pygame>=2.0.0
 
 # Text-to-speech for zone narration (piper-tts) is NOT listed here: it has no
 # 32-bit wheel, and this file must keep installing on every supported device,
-# 32-bit Raspberry Pi OS included. Every map ships with its narration
-# pre-generated, so the application runs fully without it - piper-tts is only
-# needed to (re)generate audio or to enable the runtime fallback for a map
-# that ships without pre-generated clips. See requirements-tts.txt and
-# docs/tts-setup.md.
+# 32-bit Raspberry Pi OS included. Generated narration is excluded from Git.
+# Copy prepared clips or install optional synthesis per docs/tts-setup.md.

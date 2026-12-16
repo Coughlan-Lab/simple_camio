@@ -22,10 +22,10 @@ below was run against `piper-tts==1.7.0`, which pulled in
 console-script entry point (not on `PATH`; must be invoked as
 `.venv/bin/piper`).
 
-Without this package installed, the application still runs fully - every map
-ships with its narration pre-generated - but you lose the ability to
-(re)generate audio with `generate_audio` and the runtime fallback that
-synthesizes on the fly for a map without pre-generated clips.
+A fresh clone omits generated narration. Existing recordings and locally
+generated WAVs play without Piper. Pre-generate on a build machine and
+copy the results to the Pi. A missing voice or executable leaves only
+the unavailable clips silent.
 
 ```bash
 .venv/bin/python -c "import piper; print('piper module OK')"
@@ -40,6 +40,34 @@ piper-tts 1.7.0 is GPL-3.0-or-later and publishes a `manylinux_2_17_aarch64`
 wheel, so it installs the same way on 64-bit Raspberry Pi OS. **A 32-bit
 Raspberry Pi OS is not covered by this wheel** and would need a standalone
 piper binary instead (not verified here — no 32-bit target was available).
+
+## Deployment and licensing
+
+Run `python -m src.tts.generate_audio --input1 models/SolarSystem/SolarSystem.json`
+from the repository root after installing the voice. Use `--piper-bin` and
+`--voices-dir` for separate installations. Keep the model's relative audio
+directory structure when copying. Use `--force` after text changes.
+
+At runtime, `TTSConfig.RUNTIME_FALLBACK = False` disables synthesis while
+keeping existing clips available. With fallback enabled, one background
+thread runs one process per missing clip, with a 60-second timeout per clip.
+On Linux it requests lower priority via `nice` when available. Thread
+limits for OpenMP and OpenBLAS reduce contention. Measure actual CPU load
+on the deployment device. The audio worker loads completed clips between
+commands. A pending overview can play on completion. Request zone details
+again if the clip was unavailable. Shutdown cancels the active child.
+Synthesis checks the WAV header, PCM frame count and declared data bounds
+before atomic replacement. Runtime never rewrites model JSON.
+
+Piper TTS is a separate GPL-3.0-or-later executable. Its process boundary
+isolates ONNX Runtime from MediaPipe. It does **not** establish license
+compatibility. Before distributing software or device images, review the
+exact Piper version, its bundled phonemizer, ONNX Runtime and other
+dependencies, including applicable notices and corresponding source
+obligations. Review voice weights, datasets and generated audio separately.
+The [Ukrainian model card](https://huggingface.co/rhasspy/piper-voices/blob/main/uk/uk_UA/ukrainian_tts/medium/MODEL_CARD)
+lists CC0 for the dataset. That statement alone does not license the entire
+deployment. Keep the applicable license files with redistributed components.
 
 ## Download the voice
 

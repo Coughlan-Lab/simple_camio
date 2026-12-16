@@ -28,30 +28,13 @@ Python environments and unrelated macOS configuration changes are excluded.
 
 ## Validation
 
-A clean source snapshot without local macOS changes, new maps, or a sibling maker
-checkout passed **203 tests, with one optional test skipped**, on 2026-10-20.
-Core reader tests create temporary input files and require neither Node.js nor
-the maker. Only the optional comparison with the actual maker exporter skips
-when that checkout or Node.js is unavailable; that comparison also passed in
-this workspace.
+Run `python -m pytest -q tests/test_maker_reader.py` with Node.js and a
+sibling checkout named `simple-camio-map-editor` for a direct comparison
+with the editor exporter and rasterizer. The remaining reader tests use
+temporary maps.
 
-Regression coverage includes legacy CnapMap loading, strict maker validation,
-unchanged JSON after relocation and synthesis, original recording reuse,
-forced generation, partial synthesis failures, repeated runtime loading,
-legacy descriptions, and colliding/explicitly owned narration destinations.
-Synthesis tests use temporary files; the existing maps were only read. SHA-256
-checks confirmed that all 173 existing files under models/ remained unchanged.
-
-Pytest returned exit code 0. Pyglet still prints a display-related interpreter
-shutdown traceback in the sandbox without a Cocoa display; physical camera
-tracking, audible playback and Raspberry Pi operation require device testing.
-
-## Branch and future PR
-
-The reader branch is based on upstream `auto-narration` commit
-`d69e05e89bb0802dfbf82771614d7be1107acc4e`. Publish it to
-`tByte97/simple_camio:reader-tts-integration`; do not create a PR yet.
-
-A later reader-only PR can target `samaranin/simple_camio:auto-narration`, or
-`master` after upstream TTS PR #8 is merged. A PR to today's master would also
-include the upstream TTS commits.
+Use `python -m src.map_reader --input1 models/SolarSystem/SolarSystem.json --allow-missing-audio`
+before generation and omit the flag after copying audio. The strict
+preflight checks exact RGB mask coverage and equal image dimensions.
+Older CnapMap assets have different widths. Heart and UkraineMap contain
+additional mask colors. The application keeps these legacy maps loadable.

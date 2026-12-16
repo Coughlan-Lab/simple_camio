@@ -9,7 +9,7 @@ Description: Simple CamIO 2D is a Python version of CamIO specialized to a flat,
 - **Double-Tap Support**: Reliable double-tap detection for triggering actions
 - **Spatial Audio**: Zone-based audio feedback with ambient soundscapes
 - **SIFT Tracking**: Robust map tracking using SIFT/ORB feature matching
-- **Threaded Architecture**: Non-blocking camera capture and display for high performance (400+ FPS)
+- **Threaded Architecture**: Non-blocking camera capture and display
 - **Data Collection**: Automatic collection of tap detection data for classifier training
 - **Headless Mode**: Run without display window - perfect for Raspberry Pi daemon deployment
 - **Low-Power Sleep**: Drops to 1 FPS once the map is tracked and no hand has been seen for a while
@@ -115,7 +115,10 @@ unattended runs.
 
 To run in headless mode (no display window, suitable for Raspberry Pi daemon):
 ```bash
-# Inside a virtual display, so pyglet can still reach an audio device
+# Without a display, use pygame
+python simple_camio.py --headless --camera 0
+
+# To use pyglet with a virtual display
 xvfb-run -a python simple_camio.py --headless --camera 0 --input1 models/CnapMap/CnapFirstFloor.json
 
 # Or against an existing display
@@ -124,8 +127,8 @@ DISPLAY=:0 python simple_camio.py --headless --camera 0
 Stop it with Ctrl+C or `SIGTERM`; both run the full shutdown (workers joined,
 camera released, goodbye message played).
 
-**Note for Raspberry Pi:** Headless mode requires `xvfb` or a `DISPLAY` environment variable for audio support.
-Install with: `sudo apt-get install xvfb`
+With no reachable display, CamIO tries pygame. The supplied systemd
+unit uses xvfb for pyglet. Both need access to an audio output.
 
 See [RASPBERRY_PI_DAEMON.md](RASPBERRY_PI_DAEMON.md) for detailed instructions on running as a Linux daemon/service.
 
@@ -152,7 +155,7 @@ To use, simply make a pointing gesture by extending the index finger out and cur
 
 1. **Clone the repository:**
    ```powershell
-   git clone https://github.com/Coughlan-Lab/simple_camio.git
+   git clone https://github.com/samaranin/simple_camio.git
    cd simple_camio
    ```
 
@@ -279,28 +282,33 @@ Run `python simple_camio.py --help` for the full flag list.
 
 ## Zone narration
 
-Each hotspot's spoken description is generated, not recorded: `generate_audio`
-reads a hotspot's `textDescription` (and, for the map-level clip, the model's
-`mapDescriptionText`) and synthesizes a WAV with Piper, then rewrites the
-model's `audioDescription` / `map_description` to point at it. Only missing
-audio is produced - existing clips are left alone unless `--force` is passed.
+**Generate missing audio before deployment.** A fresh clone includes zone
+recordings for UkraineMap, CnapMap and Heart. Their map overviews and the
+15 names and 15 detail clips for SolarSystem need generation or copying.
+SolarSystem has no overview text. Git ignores generated WAVs.
 
-```powershell
-python -m src.tts.generate_audio --input1 models/UkraineMap/UkraineMap.json
+Install [Piper and the Ukrainian voice](docs/tts-setup.md) on the build
+machine. Run this command for each model you deploy.
+
+```bash
+python -m src.tts.generate_audio --input1 models/SolarSystem/SolarSystem.json
 ```
 
-This requires the `piper-tts` package and a downloaded voice model - install
-with `uv pip install --python .venv/bin/python -r requirements-tts.txt`; it
-is not in `requirements.txt` because it has no wheel for 32-bit Raspberry Pi
-OS. See [docs/tts-setup.md](docs/tts-setup.md) for installing Piper and
-fetching the `uk_UA-ukrainian_tts-medium` voice used by the bundled maps.
+Existing recordings and valid generated clips are reused. Use `--force`
+after editing narration text. The CLI updates legacy paths when needed
+after successful generation. Standard editor paths stay unchanged.
+Copy the model folder including its audio to the device.
 
-The generated WAVs are not committed to the repository - they are build
-output from text that already lives in the model JSON. A map that ships
-without its `tts/` audio is not broken: `ZoneAudioPlayer` synthesizes
-whatever clips are missing the first time the model loads, so a fresh clone
-or a map without pre-generated narration still speaks, at the cost of a
-short delay on that first load.
+CamIO plays available clips without Piper. With `TTSConfig.RUNTIME_FALLBACK`
+enabled (the default), a background worker tries to generate missing clips
+when Piper and its local voice are available. Missing clips stay silent
+until ready. Runtime leaves the JSON untouched.
+
+Point to hear a zone. Double-tap or hold the index and middle fingers over
+one zone for at least 0.4 seconds and three distinct observations to request
+its detail sentence. Without a detail clip, CamIO repeats the zone name.
+A tap just outside a zone may reuse a hit within 1.5 seconds and 1 cm
+(20 mask pixels on maps without calibration).
 
 ## Troubleshooting
 
@@ -344,7 +352,7 @@ __________________________________________________
 1. Download and install Python 3.9.13 from https://www.python.org.
 2. From the command line, in your working directory, type and enter "python -m venv camio"
 3. Then type and enter "camio\Scripts\activate"
-4. Then type and enter "git clone https://github.com/Coughlan-Lab/simple_camio.git"
+4. Then type and enter "git clone https://github.com/samaranin/simple_camio.git"
 5. Then type and enter "cd simple_camio" followed by "git fetch"
 6. Then type and enter "pip install -r requirements.txt"
 

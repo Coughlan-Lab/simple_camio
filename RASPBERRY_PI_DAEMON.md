@@ -2,50 +2,13 @@
 
 This guide explains how to run Simple CamIO in headless mode as a system daemon on Raspberry Pi or other Linux systems.
 
-## Important: Headless Audio Setup
+## Headless audio
 
-When running without X11 (no display server), Pyglet audio needs special configuration. Choose one of these methods:
-
-### Method 1: Using xvfb (Virtual Display - Recommended)
-
-Install xvfb (X virtual framebuffer):
-```bash
-sudo apt-get update
-sudo apt-get install -y xvfb
-```
-
-Run with xvfb:
-```bash
-xvfb-run python simple_camio.py --headless
-```
-
-### Method 2: Set DISPLAY Environment Variable
-
-If you have X11 running or PulseAudio configured:
-```bash
-export DISPLAY=:0
-python simple_camio.py --headless
-```
-
-### Method 3: Use PulseAudio (Best for Production)
-
-Ensure PulseAudio is running:
-```bash
-# Install PulseAudio if not present
-sudo apt-get install -y pulseaudio
-
-# Start PulseAudio for your user
-pulseaudio --start
-
-# Verify it's running
-pulseaudio --check && echo "PulseAudio is running"
-```
-
-Then run with DISPLAY set:
-```bash
-export DISPLAY=:0
-python simple_camio.py --headless
-```
+Without a reachable display CamIO uses pygame from `requirements.txt`.
+Check that the service user can access the sound device. The supplied
+systemd unit runs pyglet via `xvfb-run` and requires `xvfb` for that
+command. To use pygame instead, use the direct Python command in the
+unit with no DISPLAY. Pass `--camera 0` or your actual camera index.
 
 ## Headless Mode
 
@@ -82,14 +45,9 @@ When running in headless mode:
 
 ## Zone Narration Audio
 
-Zone narration is generated off-device and shipped as WAV files - see the
-"Zone narration" section of [README.md](README.md) and
-[docs/tts-setup.md](docs/tts-setup.md). Those WAVs are gitignored
-(`models/*/Audio/tts/`, `models/*/Sound/tts/`) because they are build output,
-so a `git clone` on the Pi does **not** bring them along, and the Pi has no
-network at runtime to synthesize them itself. Get them onto the device
-*before* it goes into service, using whichever of the two options below the
-deployment intends:
+A fresh clone includes existing recordings but excludes generated WAVs
+and the Piper voice. Prepare all missing narration before taking the Pi
+offline. Once installed locally, synthesis needs no network connection.
 
 ### Option 1 (recommended): copy the pre-generated audio
 
@@ -99,9 +57,9 @@ directories over, preserving the `models/<Map>/...` structure:
 
 ```bash
 # Run from the repository root, on the machine that generated the audio.
-# --relative (with the models/./ marker) recreates the models/<Map>/... path
+# --relative (with the ./models prefix) recreates the models/<Map>/... path
 # under the destination instead of flattening it.
-rsync -av --relative models/./*/Audio/tts models/./*/Sound/tts \
+rsync -av --relative ./models/*/Audio/tts ./models/*/Sound/tts \
     pi@raspberrypi.local:/home/pi/simple_camio/
 ```
 
@@ -130,10 +88,13 @@ uv pip install --python venv/bin/python -r requirements-tts.txt
 rsync -av models/tts_voices/ pi@raspberrypi.local:/home/pi/simple_camio/models/tts_voices/
 ```
 
-This is a fallback, not a substitute for Option 1: synthesizing on a Pi 4
-took whole minutes for a model's full clip set during development, so a
-device relying on this alone speaks late (or, per the standing rule, stays
-silent) on its first run with each map.
+Runtime synthesis starts in the background. Each clip stays unavailable
+until the audio worker loads it. Give the service user write access to
+the map audio directory if synthesis is enabled. Disable synthesis with
+`TTSConfig.RUNTIME_FALLBACK = False` for a read-only deployment. A Pi 4
+can take minutes to generate a full set. Check frame rate, temperature and
+wake latency under load. See [TTS setup](docs/tts-setup.md) for timeouts,
+shutdown and redistribution obligations.
 
 ## Running as a Systemd Service
 
@@ -144,7 +105,7 @@ First, ensure Simple CamIO is installed and working:
 ```bash
 # Clone the repository (if not already done)
 cd /home/pi
-git clone https://github.com/Coughlan-Lab/simple_camio.git
+git clone https://github.com/samaranin/simple_camio.git
 cd simple_camio
 
 # Create virtual environment

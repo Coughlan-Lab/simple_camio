@@ -93,7 +93,7 @@ def _has_zone_ids(model):
     return bool(hotspots) and all('id' in hotspot for hotspot in hotspots)
 
 
-def resolve_model(document, model_file, app_root=APP_ROOT):
+def resolve_model(document, model_file, app_root=APP_ROOT, *, exact_audio=False):
     """Resolve existing maker/legacy paths, preserving future TTS destinations.
 
     No package version, canonical image filename or new JSON field is required.
@@ -137,6 +137,8 @@ def resolve_model(document, model_file, app_root=APP_ROOT):
                     return path
         if generated is not None and model_audio.usable(generated):
             return _inside(base, generated)
+        if exact_audio:
+            return None
         if audio_files is None:
             audio_files = [p for p in base.rglob('*') if p.suffix.lower() in AUDIO_SUFFIXES and model_audio.usable(p)]
         stem = PurePosixPath(value.replace('\\', '/')).stem.casefold() if value else ''
@@ -316,7 +318,7 @@ def validate_images(model, strict=False):
 
 def read_map(filename, app_root=APP_ROOT):
     source = Path(filename).expanduser().resolve()
-    if source.suffix.casefold() == '.camio':
+    if source.suffix.casefold() in ('.camio', '.zip'):
         from src.web_camio import load
         return load(source, app_root)
     document = json.loads(source.read_text(encoding='utf-8'))
@@ -335,7 +337,7 @@ def read_map(filename, app_root=APP_ROOT):
 
 def main():
     parser = argparse.ArgumentParser(description='Check an existing maker export without starting the camera')
-    parser.add_argument('--input1', required=True, help='Model JSON or Web CamIO .camio archive')
+    parser.add_argument('--input1', required=True, help='Model JSON, Web CamIO .camio or SIM bundle .zip')
     parser.add_argument('--allow-missing-audio', action='store_true', help='Check before generating narration')
     args = parser.parse_args()
     model = None

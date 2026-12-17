@@ -1,16 +1,11 @@
-"""Read the text-only, exact-mask subset of Web CamIO packages."""
+"""Adapt Web CamIO packages and SIM bundles to native runtime models."""
 
-import json
+import logging
 from pathlib import Path
-import stat
-import struct
 from tempfile import TemporaryDirectory
-import zipfile
-import zlib
 
-
-_MIB = 1024 * 1024
-_LIMITS = {'data.json': _MIB, 'template.png': 16 * _MIB, 'colorMap.png': 16 * _MIB}
+from src import web_cache
+from src.web_archive import read_files, sound_path
 
 
 class WebMap(dict):
@@ -21,67 +16,61 @@ class WebMap(dict):
         self._workspace = workspace
 
     def close(self):
-        self._workspace.cleanup()
+        if self._workspace is not None:
+            self._workspace.cleanup()
 
 
-def _check_directory(stream):
-    # Bound the central directory before ZipFile allocates one object per entry.
-    # The three-file SIM export uses an ordinary, single-disk ZIP without a comment.
-    size = stream.seek(0, 2)
-    if not 22 <= size <= sum(_LIMITS.values()) + 65536:
-        raise ValueError('Invalid .camio archive size')
-    if size >= 42:
-        stream.seek(-42, 2)
-        if stream.read(4) == b'PK\x06\x07':
-            raise ValueError('ZIP64 .camio archives are not supported')
-    stream.seek(-22, 2)
-    signature, disk, start, count, total, length, offset, comment = struct.unpack(
-        '<4s4H2IH', stream.read(22))
-    if (signature != b'PK\x05\x06' or disk or start or comment or count != total
-            or total != len(_LIMITS) or length > 65536 or offset + length != size - 22):
-        raise ValueError('Expected a simple .camio ZIP with data.json, template.png and colorMap.png')
+def _normalize_mask(image, colors):
+    """Keep exact interiors. Treat outlines and thin blended edges as background."""
+    import cv2 as cv
+    import numpy as np
+
+    palette = np.array(sorted(colors), dtype=np.uint32)
+    unknown = np.zeros(image.shape[:2], dtype=np.uint8)
+    for start in range(0, len(image), 128):
+        stripe = image[start:start + 128]
+        rgb = stripe[:, :, 2].astype(np.uint32)
+        rgb = (rgb << 8) | stripe[:, :, 1]
+        rgb = (rgb << 8) | stripe[:, :, 0]
+        # Black outlines are not zones. Avoid guessing a nearby room by color.
+        other = ~np.isin(rgb, palette) & (rgb != 0xffffff)
+        unknown[start:start + len(stripe)] = other & (rgb != 0)
+        stripe[other] = 255
+    if cv.erode(unknown, np.ones((5, 5), np.uint8), borderValue=0).any():
+        raise ValueError('Mask contains a large undeclared color region')
 
 
-def _read_files(source, directory):
-    with source.open('rb') as stream:
-        _check_directory(stream)
-        with zipfile.ZipFile(stream) as archive:
-            members = archive.infolist()
-            if len(members) != len(_LIMITS) or {m.orig_filename for m in members} != set(_LIMITS):
-                raise ValueError('Unexpected, duplicate or missing .camio archive member')
-            for member in members:
-                kind = stat.S_IFMT(member.external_attr >> 16)
-                if (kind not in (0, stat.S_IFREG) or member.flag_bits & 1
-                        or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-                        or not 0 < member.file_size <= _LIMITS[member.filename]):
-                    raise ValueError(f'Unsupported or oversized .camio entry: {member.filename}')
-            document = json.loads(archive.read('data.json').decode('utf-8-sig'))
-            for name in ('template.png', 'colorMap.png'):
-                data = archive.read(name)
-                if len(data) < 33 or data[:16] != b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR':
-                    raise ValueError(f'Invalid PNG header: {name}')
-                width, height = struct.unpack_from('>II', data, 16)
-                if not (0 < width <= 8192 and 0 < height <= 8192 and width * height <= 8_000_000):
-                    raise ValueError(f'Invalid or oversized PNG dimensions: {name}')
-                # Never use archive paths or user-provided labels as filenames.
-                (directory / name).write_bytes(data)
-    return document
-
-
-def _check_opacity(directory):
-    # IMREAD_COLOR discards alpha and can expose otherwise invisible labels.
+def _prepare_images(directory, colors):
     import cv2 as cv
 
     for name in ('colorMap.png', 'template.png'):
+        path = str(directory / name)
         try:
-            image = cv.imread(str(directory / name), cv.IMREAD_UNCHANGED)
+            image = cv.imread(path, cv.IMREAD_UNCHANGED)
+            if image is None or image.dtype.name != 'uint8':
+                raise ValueError(f'Expected an 8-bit PNG: {name}')
+            if image.ndim == 2:
+                image = cv.cvtColor(image, cv.COLOR_GRAY2BGR)
+            if image.shape[2] == 4:
+                alpha = image[:, :, 3:4]
+                if name == 'colorMap.png' and alpha.min() != 255:
+                    raise ValueError('Expected an opaque PNG: colorMap.png')
+                # SIM renders its template onto a transparent canvas. Composite
+                # onto white paper in stripes to bound memory on the Pi.
+                if name == 'template.png':
+                    for start in range(0, len(image), 128):
+                        rgb = image[start:start + 128, :, :3]
+                        a = alpha[start:start + 128].astype('uint16')
+                        rgb[:] = 255 - ((255 - rgb) * a + 127) // 255
+                image = cv.cvtColor(image, cv.COLOR_BGRA2BGR)
+                del alpha
+            if name == 'colorMap.png':
+                _normalize_mask(image, colors)
+            if not cv.imwrite(path, image):
+                raise ValueError(f'Cannot prepare {name}')
+            del image
         except cv.error as error:
-            raise ValueError(f'Cannot decode {name}') from error
-        if image is None or image.dtype.name != 'uint8':
-            raise ValueError(f'Expected an 8-bit PNG: {name}')
-        if image.ndim == 3 and image.shape[2] == 4 and image[:, :, 3].min() != 255:
-            raise ValueError(f'Expected an opaque PNG: {name}')
-        del image
+            raise ValueError(f'Cannot prepare {name}') from error
 
 
 def _text(obj, key, default=''):
@@ -109,13 +98,11 @@ def _convert(document, fallback_name):
         title = _text(zone, 'title') if isinstance(zone, dict) else ''
         if not title:
             raise ValueError(f'Expected a title for hotspot {index}')
-        if _text(zone, 'sound'):
-            raise ValueError('Web CamIO sound assets are not supported yet')
         if zone.get('color') in ([255, 255, 255], [0, 0, 0]):
             raise ValueError('White background and black out-of-bounds colors are reserved')
         zone_id = f'zone-{index}'
         hotspot = {'id': zone_id, 'textDescription': title,
-                   'color': zone.get('color'), 'audioDescription': f'Audio/tts/{zone_id}.wav'}
+                   'color': zone.get('color'), 'audioDescription': sound_path(zone, index)}
         detail = _text(zone, 'description')
         if detail:
             hotspot.update(detailText=detail, detailAudio=f'Audio/tts/{zone_id}-detail.wav')
@@ -124,20 +111,39 @@ def _convert(document, fallback_name):
 
 
 def load(source, app_root):
-    from src.map_reader import resolve_model, validate_images
+    from src.map_reader import _zone_colors, resolve_model, validate_images
 
-    workspace = TemporaryDirectory(prefix='simple-camio-')
-    directory = Path(workspace.name)
-    try:
+    def resolved(document, directory):
+        return resolve_model(_convert(document, source.stem), directory / 'data.json',
+                             app_root, exact_audio=True)
+
+    bundle = source.suffix.casefold() == '.zip'
+    with source.open('rb') as stream:
+        cache = web_cache.location(stream, bundle)
+        if cache:
+            document = web_cache.cached(cache)
+            if document:
+                return WebMap(resolved(document, cache), None)
         try:
-            document = _read_files(source, directory)
-        except (zipfile.BadZipFile, NotImplementedError, zlib.error, EOFError,
-                struct.error, RecursionError) as error:
-            raise ValueError(f'Invalid .camio archive: {error}') from error
-        model = resolve_model(_convert(document, source.stem), directory / 'data.json', app_root)
-        _check_opacity(directory)
-        validate_images(model, strict=True)
-        return WebMap(model, workspace)
-    except BaseException:
-        workspace.cleanup()
-        raise
+            workspace = TemporaryDirectory(prefix='simple-camio-', dir=cache.parent if cache else None)
+        except OSError:
+            cache = None
+            workspace = TemporaryDirectory(prefix='simple-camio-')
+        directory = Path(workspace.name)
+        try:
+            document = read_files(stream, directory, bundle)
+            model = resolved(document, directory)
+            _prepare_images(directory, _zone_colors(model))
+            validate_images(model, strict=True)
+            if cache:
+                try:
+                    web_cache.publish(directory, cache, document)
+                except OSError as error:
+                    logging.getLogger(__name__).warning('Using temporary map assets: %s', error)
+                    return WebMap(model, workspace)
+                workspace.cleanup()
+                return WebMap(resolved(document, cache), None)
+            return WebMap(model, workspace)
+        except BaseException:
+            workspace.cleanup()
+            raise

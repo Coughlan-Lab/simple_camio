@@ -49,7 +49,7 @@ def initialize_system(model_path, cam_port=None):
     Initialize all system components.
 
     Args:
-        model_path (str): Path to a model JSON or Web CamIO .camio archive
+        model_path (str): Path to a model JSON, Web CamIO .camio or SIM bundle .zip
         cam_port (int, optional): Camera port to use. When given, camera
             auto-detection is skipped entirely (required for daemon runs).
 
@@ -882,7 +882,7 @@ def cleanup(cap, components, workers):
 if __name__ == "__main__":
     # Parse command line arguments
     parser = argparse.ArgumentParser(description='CamIO - Interactive Map System')
-    parser.add_argument('--input1', help='Path to a model JSON or Web CamIO .camio archive',
+    parser.add_argument('--input1', help='Path to a model JSON, Web CamIO .camio or SIM bundle .zip',
                        default='models/UkraineMap/UkraineMap.json')
     parser.add_argument('--camera', type=int, default=None, metavar='PORT',
                        help='Camera port to use, skipping auto-detection. '

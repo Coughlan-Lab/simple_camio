@@ -26,44 +26,62 @@ Simple CamIO can now automatically collect tap detection data while you use the 
 
 For detailed instructions, see [DATA_COLLECTION_GUIDE.md](src/tap_classifier/DATA_COLLECTION_GUIDE.md).
 
-## Web CamIO packages (experimental)
+## Web CamIO and SIM bundles (experimental)
 
-Pass a supported `.camio` file directly to the same reader as a native model.
-Check the package before starting the camera.
+Open a Web CamIO `.camio` file or a SIM `_bundle.zip` directly. The reader
+follows the layout in the [SIM exporter](https://sim.acad.ucsc.edu/sim.bundle.js).
+Tests use synthetic packages. Original partner exports still need verification.
 
 ```sh
-python -m src.map_reader --input1 School.camio --allow-missing-audio
+python -m src.map_reader --input1 School_bundle.zip --allow-missing-audio
+python simple_camio.py --input1 School_bundle.zip
 python simple_camio.py --input1 School.camio
 ```
 
-This first adapter accepts a text-only subset of the Web CamIO structure seen
-in the [SIM exporter](https://sim.acad.ucsc.edu/sim.bundle.js). Compatibility
-with original partner archives has not yet been verified.
+### Supported inputs
 
-- Use an ordinary unencrypted ZIP named `.camio`, stored or deflated, without
-  comments, folders, ZIP64 or extra members. It must contain exactly
-  `data.json` (up to 1 MiB), `template.png` and `colorMap.png` (up to 16 MiB each).
-- JSON must contain a `metadata` object and 1–1000 `hotspots`. Each hotspot needs
-  a nonempty `title` and a unique RGB integer triple in `color`. The optional
-  `description` supplies detailed narration. Omit `sound` or use an empty string.
-  IDs are assigned in list order, so repeated titles have separate audio paths.
-  Web application options do not override local settings.
-- Use opaque 8-bit PNGs of matching dimensions, at most 8 million pixels and
-  8192 pixels per side. Use white background and exact zone colors. Black is
-  reserved. Masks with black outlines or blended edges, including some SIM
-  exports, require further processing and will be rejected. Outer SIM bundle
-  ZIPs, embedded audio and editor project JSON are unsupported.
-- No physical scale is inferred. The existing 20-pixel double-tap tolerance
-  applies when calibration is absent. Check tracking on the physical print.
+- The outer SIM ZIP must have one `.camio` member and may contain SVG files.
+  The reader ignores SVGs. The inner package contains `data.json` (up to 1 MiB),
+  `template.png`, `colorMap.png` (up to 16 MiB each) and referenced recordings.
+  Each ZIP must be stored or deflated, with no encryption, ZIP64 or comments.
+  Limits per layer are 128 MiB on disk and expanded, 1100 entries and a
+  256 KiB central directory.
+- JSON needs a `metadata` object and 1–1000 `hotspots`. Each hotspot needs a
+  nonempty `title` and a unique RGB integer triple in `color`. The optional
+  `description` supplies detailed narration. IDs follow list order, so repeated
+  titles have separate audio paths. Web options do not override local settings.
+- Use matching 8-bit PNG dimensions up to 8 million pixels and 8192 pixels
+  per side. Templates with transparency are composited onto white paper.
+  The mask must be opaque with white background. Keep at least one exact
+  pixel per zone. The reader turns black outlines and thin undeclared shades
+  into white background. It rejects a 5×5 block of unknown nonblack colors.
+  Check small rooms and edges on the print. No physical scale is inferred.
+  The existing 20-pixel double-tap tolerance applies without calibration.
+- A nonempty `sound` must be an exact, relative archive path such as
+  `sounds/room.wav`. PCM WAV is validated. MP3, OGG and FLAC playback depends
+  on the audio backend and codecs. Each recording may be up to 16 MiB and
+  copied recordings up to 80 MiB total, counting shared clips per zone.
+  Missing references are rejected. Leave `sound` empty or omit it for
+  [optional runtime synthesis](docs/tts-setup.md). Without Piper, embedded
+  and cached clips play and missing speech remains silent. Preflight without
+  `--allow-missing-audio` reports missing clips without generating them.
+  The offline generation CLI still requires native JSON.
 
-The reader never changes the archive. Images and generated speech are private
-to each load and removed on normal shutdown. Python callers should retain the
-returned model while using its paths and call `model.close()` afterwards for
-Web CamIO packages. There is no persistent audio cache for these packages.
-To hear the labels, configure [Piper runtime synthesis](docs/tts-setup.md).
-Without it, tracking still works but these text-only zones are silent.
-Preflight without `--allow-missing-audio` reports missing clips and does not
-synthesize them. The offline generation CLI still requires a native model.
+### Local cache
+
+The original archive stays unchanged. The reader stores map content and
+speech under `$XDG_CACHE_HOME/simple-camio` (default `~/.cache/simple-camio`).
+Set `CAMIO_CACHE_DIR` to a writable private parent folder to relocate it, or
+set `CAMIO_CACHE_DIR=""` to use temporary files. A service account needs its
+own writable directory for persistence. Python callers should keep the model
+alive until playback stops and call `model.close()` to release temporary files.
+
+Changing archive bytes, input format, adapter cache version, voice name or
+speech subdirectory selects a new entry. The reader verifies immutable assets
+by SHA-256 and rebuilds incomplete entries. Generated WAVs use the normal
+audio validation. There is no automatic eviction. With CamIO stopped, remove
+the cache directory to reclaim space or refresh a voice replaced under the
+same name. Native JSON maps bypass this cache.
 
 ## Native JSON models
 

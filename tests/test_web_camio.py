@@ -20,7 +20,8 @@ def png(image):
 
 
 @pytest.fixture
-def files():
+def files(monkeypatch):
+    monkeypatch.setenv('CAMIO_CACHE_DIR', '')
     mask = np.full((40, 60, 3), 255, np.uint8)
     mask[:20] = [30, 20, 10]
     mask[21:] = [5, 7, 9]
@@ -150,3 +151,141 @@ def test_reject_extra_duplicate_and_corrupt_entries(tmp_path, files):
         read_map(source)
     with pytest.raises(ValueError):
         read_map(package(tmp_path, {**files, 'extra': b'data'}))
+
+
+def bundle(tmp_path, source, **other):
+    target = tmp_path / 'School_bundle.zip'
+    with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as archive:
+        archive.write(source, 'camio_assets.camio')
+        archive.writestr('School.svg', b'<svg/>')
+        for name, data in other.items():
+            archive.writestr(name, data)
+    return target
+
+
+def test_sim_bundle_edges_and_template(tmp_path, files):
+    mask = cv.imdecode(np.frombuffer(files['colorMap.png'], np.uint8), cv.IMREAD_COLOR)
+    mask[18:22] = 0
+    mask[17] = [15, 10, 5]
+    mask[22] = [127, 128, 130]
+    files['colorMap.png'] = png(mask)
+    template = np.zeros((40, 60, 4), np.uint8)
+    template[1, 1, 3] = 128
+    files['template.png'] = png(template)
+    path = bundle(tmp_path, package(tmp_path, files))
+    before = path.read_bytes()
+    model = read_map(path)
+    result = cv.imread(model['filename'])
+    assert np.all(result[17:23] == 255)
+    assert np.array_equal(result[:17], mask[:17])
+    assert np.array_equal(result[23:], mask[23:])
+    template = cv.imread(model['template_image'])
+    assert np.all(template[0, 0] == 255) and np.all(template[1, 1] == 127)
+    model.close()
+    assert path.read_bytes() == before
+
+
+def test_reject_unknown_interior(tmp_path, files):
+    mask = cv.imdecode(np.frombuffer(files['colorMap.png'], np.uint8), cv.IMREAD_COLOR)
+    mask[4:15, 4:15] = 100
+    files['colorMap.png'] = png(mask)
+    with pytest.raises(ValueError, match='undeclared'):
+        read_map(package(tmp_path, files))
+
+
+@pytest.mark.parametrize('name', ['another.camio', '../outside.svg', 'nested.zip', 'evil.js'])
+def test_ambiguous_or_unsafe_bundle(tmp_path, files, name):
+    with pytest.raises(ValueError):
+        read_map(bundle(tmp_path, package(tmp_path, files), **{name: b'bad'}))
+
+
+def test_embedded_audio_and_cache(tmp_path, files, monkeypatch):
+    from src.config import TTSConfig
+    from src.tts.model_audio import pending
+
+    monkeypatch.setenv('CAMIO_CACHE_DIR', str(tmp_path / 'cache'))
+    doc = json.loads(files['data.json'])
+    doc['hotspots'][0]['sound'] = 'sounds/клас.wav'
+    doc['hotspots'][1]['title'] = 'zone-1'
+    files['data.json'] = json.dumps(doc)
+    recording = (Path(__file__).parents[1] / 'MP3/quick_blip.wav').read_bytes()
+    files['sounds/клас.wav'] = recording
+    source = bundle(tmp_path, package(tmp_path, files))
+    model = read_map(source)
+    first, second = model['hotspots']
+    assert Path(first['audioDescription']).read_bytes() == recording
+    assert not Path(second['audioDescription']).exists()
+    assert len(pending(narration_entries(model))) == 2
+    generated = Path(second['audioDescription'])
+    generated.parent.mkdir(exist_ok=True)
+    generated.write_bytes(recording)
+    mask = Path(model['filename'])
+    stamp = mask.stat().st_mtime_ns
+    model.close()
+    again = read_map(source)
+    assert again == model and mask.stat().st_mtime_ns == stamp
+    assert len(pending(narration_entries(again))) == 1
+    mask.write_bytes(b'interrupted write')
+    assert read_map(source) == model and cv.imread(str(mask)) is not None
+    assert generated.read_bytes() == recording
+    with monkeypatch.context() as ctx:
+        ctx.setattr(TTSConfig, 'VOICE', 'different')
+        assert read_map(source)['filename'] != str(mask)
+    doc['hotspots'][1]['title'] = 'Changed'
+    files['data.json'] = json.dumps(doc)
+    updated = read_map(bundle(tmp_path, package(tmp_path, files)))
+    assert updated['filename'] != str(mask)
+    assert not Path(updated['hotspots'][1]['audioDescription']).exists()
+
+
+@pytest.mark.parametrize('sound', ['absent.wav', 'bad.wav', 'https://example.org/a.mp3', '/absolute.wav'])
+def test_invalid_recording(tmp_path, files, sound):
+    doc = json.loads(files['data.json'])
+    doc['hotspots'][0]['sound'] = sound
+    files['data.json'] = json.dumps(doc)
+    if sound == 'bad.wav':
+        files[sound] = b'not a recording'
+    with pytest.raises(ValueError):
+        read_map(package(tmp_path, files))
+
+
+def test_unavailable_cache_uses_private_files(tmp_path, files, monkeypatch):
+    source = package(tmp_path, files)
+    monkeypatch.setenv('CAMIO_CACHE_DIR', str(source))
+    model = read_map(source)
+    mask = Path(model['filename'])
+    assert mask.exists()
+    model.close()
+    assert not mask.exists()
+
+
+def test_interrupted_cache_publish_preserves_live_model(tmp_path, files, monkeypatch):
+    from src import web_cache
+
+    monkeypatch.setenv('CAMIO_CACHE_DIR', str(tmp_path / 'cache'))
+    source = package(tmp_path, files)
+    replace = Path.replace
+
+    def fail_after_first(self, target):
+        if target.name == 'template.png':
+            raise PermissionError('read-only')
+        return replace(self, target)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(Path, 'replace', fail_after_first)
+        model = read_map(source)
+        mask = Path(model['filename'])
+        assert mask.is_file() and Path(model['template_image']).is_file()
+        model.close()
+        assert not mask.exists()
+    recovered = read_map(source)
+    assert web_cache.cached(Path(recovered['filename']).parent)
+
+
+def test_native_regression_no_cache_side_effects(tmp_path, monkeypatch):
+    monkeypatch.setenv('CAMIO_CACHE_DIR', str(tmp_path / 'cache'))
+    for name, stem in [('UkraineMap', 'UkraineMap'), ('CnapMap', 'CnapFirstFloor'),
+                       ('Heart', 'Heart'), ('SolarSystem', 'SolarSystem')]:
+        model = read_map(Path('models') / name / (stem + '.json'))
+        assert model['hotspots'] and Path(model['filename']).is_file()
+    assert not (tmp_path / 'cache').exists()

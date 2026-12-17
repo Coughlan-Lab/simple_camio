@@ -43,7 +43,67 @@ When running in headless mode:
 - Or send SIGTERM: `kill <pid>`
 - The application will perform graceful shutdown
 
-## Zone Narration Audio
+## Web CamIO and SIM on Pi 4
+
+Use a supported [Web CamIO or SIM package](README.md#supported-inputs).
+The following commands assume the project root, an activated environment
+and the same Linux user and audio session that will run the service.
+
+### Check a package without the camera
+
+```bash
+export CAMIO_CACHE_DIR="$HOME/.cache"
+map="$HOME/maps/School_bundle.zip"
+python -m src.map_reader --input1 "$map" --profile --allow-missing-audio
+python -m src.map_reader --input1 "$map" --profile --allow-missing-audio
+```
+
+On a new package expect `built` then `hit`. An existing entry can give two
+hits. `temporary` means persistence was disabled or unavailable. Check free
+space and permissions for the service account. To measure a fresh cache
+without disturbing installed speech, point both runs at the same new private
+directory. `--profile` reports reader time and Linux process peak RSS through
+loading, before the separate strict image and audio checks. It excludes
+camera startup, tracking and synthesis.
+
+### Verify speech and service settings
+
+Use embedded recordings or run Simple CamIO with local Piper configured to
+populate missing clips. Keep the same archive, voice name and cache location.
+The reader never synthesizes speech. After preparation, check all requested
+recordings with the device's audio backend.
+
+```bash
+python -m src.map_reader --input1 "$map" --check-audio
+python simple_camio.py --headless --camera 0 --input1 "$map"
+```
+
+The first command reports missing narration or decoding failures and returns
+a nonzero status on error. To check only available files before synthesis,
+combine `--check-audio` with `--allow-missing-audio`. Decoding does not prove
+that the speakers are audible. For a service using Xvfb, prefix both commands
+with `xvfb-run -a` to test the same backend.
+
+In the systemd unit, set `--input1` to the absolute archive path and add
+`Environment="CAMIO_CACHE_DIR=/home/pi/.cache"` under `[Service]`, adjusting
+the path for the actual account. Use a private directory writable by that
+user. Cache data includes floor plans and speech. Check disk space periodically
+because old versions are retained. Native JSON narration folders and the
+offline JSON generator described below do not populate the package cache.
+
+### Physical acceptance checks
+
+1. Record Pi model, OS architecture, map dimensions, first and repeat load
+   times, peak RSS and available storage. Check memory and temperature again
+   during sustained tracking with synthesis enabled.
+2. Align the print and template. Probe room interiors, narrow corridors,
+   walls and doorways. Confirm that no neighboring room is spoken on a wall.
+3. Confirm that two rooms sharing a title play their own recordings. Test
+   pointing, double tap, two-finger hold and recovery after losing the map.
+4. Restart offline with runtime synthesis disabled. Verify cached speech,
+   physical volume, sleep/wake and clean service shutdown.
+
+## Native JSON zone narration audio
 
 A fresh clone includes existing recordings but excludes generated WAVs
 and the Piper voice. Prepare all missing narration before taking the Pi

@@ -33,10 +33,16 @@ follows the layout in the [SIM exporter](https://sim.acad.ucsc.edu/sim.bundle.js
 Tests use synthetic packages. Original partner exports still need verification.
 
 ```sh
-python -m src.map_reader --input1 School_bundle.zip --allow-missing-audio
+python -m src.map_reader --input1 School_bundle.zip --allow-missing-audio --profile
+python -m src.map_reader --input1 School_bundle.zip --check-audio
 python simple_camio.py --input1 School_bundle.zip
 python simple_camio.py --input1 School.camio
 ```
+
+The first check allows missing narration before synthesis. The second requires
+all clips and asks the active backend to decode each one without playback.
+See the [Pi deployment checks](RASPBERRY_PI_DAEMON.md#web-camio-and-sim-on-pi-4)
+for cache timing, service configuration and physical tests.
 
 ### Supported inputs
 

@@ -38,3 +38,39 @@ before generation and omit the flag after copying audio. The strict
 preflight checks exact RGB mask coverage and equal image dimensions.
 Older CnapMap assets have different widths. Heart and UkraineMap contain
 additional mask colors. The application keeps these legacy maps loadable.
+
+
+## Web CamIO and SIM interoperability
+
+The package adapter is separate from loose JSON resolution. See the
+[package contract](../README.md#supported-inputs) and
+[device checklist](../RASPBERRY_PI_DAEMON.md#web-camio-and-sim-on-pi-4).
+Run `python -m pytest -q tests/test_web_camio.py` for synthetic fixtures.
+
+For an independent sample, export a floor with the [SIM web client](https://sim.acad.ucsc.edu/).
+Keep the original ZIP and compare it with the inner `camio_assets.camio`.
+Run preflight on both and compare zone counts, titles, decoded mask pixels
+and template dimensions. Exercise one archive from a different directory
+and repeat with the cache disabled. A successful structural check does not
+establish print alignment or SIFT tracking quality.
+
+### Development validation
+
+A Chromium harness ran the public SIM client's `downloadMapAsImage` function
+with JSZip 3.10.1 on a synthetic 80-room SVG. The 2208 × 2112 bundle passed
+strict image preflight. Its decoded BGR mask and grayscale template matched
+the previous reader byte for byte. No original partner floor plan was used.
+
+On Linux x86-64, five alternating runs per revision using the same bundle,
+two OpenCV threads and a new cache per process gave these medians. The second
+read in each process reused the cache. These measurements cover `read_map`
+with OpenCV already imported. They are not Pi performance estimates.
+
+| Revision | First read | Cached read | Process peak RSS |
+| --- | ---: | ---: | ---: |
+| PR #11 merge b767d97 | 707.9 ms | 43.3 ms | 95.3 MiB |
+| Stripe-based validation | 375.7 ms | 43.5 ms | 95.5 MiB |
+
+Separate embedded WAV, MP3, OGG and FLAC samples decoded through pygame
+(dummy audio) and pyglet (headless, silent) on this host. Codec availability
+varies by target. Test original archives and physical output before deployment.

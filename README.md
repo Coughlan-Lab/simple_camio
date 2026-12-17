@@ -26,7 +26,47 @@ Simple CamIO can now automatically collect tap detection data while you use the 
 
 For detailed instructions, see [DATA_COLLECTION_GUIDE.md](src/tap_classifier/DATA_COLLECTION_GUIDE.md).
 
-Requirements: To run Simple CamIO 2D, one needs to set up several things. 
+## Web CamIO packages (experimental)
+
+Pass a supported `.camio` file directly to the same reader as a native model.
+Check the package before starting the camera.
+
+```sh
+python -m src.map_reader --input1 School.camio --allow-missing-audio
+python simple_camio.py --input1 School.camio
+```
+
+This first adapter accepts a text-only subset of the Web CamIO structure seen
+in the [SIM exporter](https://sim.acad.ucsc.edu/sim.bundle.js). Compatibility
+with original partner archives has not yet been verified.
+
+- Use an ordinary unencrypted ZIP named `.camio`, stored or deflated, without
+  comments, folders, ZIP64 or extra members. It must contain exactly
+  `data.json` (up to 1 MiB), `template.png` and `colorMap.png` (up to 16 MiB each).
+- JSON must contain a `metadata` object and 1–1000 `hotspots`. Each hotspot needs
+  a nonempty `title` and a unique RGB integer triple in `color`. The optional
+  `description` supplies detailed narration. Omit `sound` or use an empty string.
+  IDs are assigned in list order, so repeated titles have separate audio paths.
+  Web application options do not override local settings.
+- Use opaque 8-bit PNGs of matching dimensions, at most 8 million pixels and
+  8192 pixels per side. Use white background and exact zone colors. Black is
+  reserved. Masks with black outlines or blended edges, including some SIM
+  exports, require further processing and will be rejected. Outer SIM bundle
+  ZIPs, embedded audio and editor project JSON are unsupported.
+- No physical scale is inferred. The existing 20-pixel double-tap tolerance
+  applies when calibration is absent. Check tracking on the physical print.
+
+The reader never changes the archive. Images and generated speech are private
+to each load and removed on normal shutdown. Python callers should retain the
+returned model while using its paths and call `model.close()` afterwards for
+Web CamIO packages. There is no persistent audio cache for these packages.
+To hear the labels, configure [Piper runtime synthesis](docs/tts-setup.md).
+Without it, tracking still works but these text-only zones are silent.
+Preflight without `--allow-missing-audio` reports missing clips and does not
+synthesize them. The offline generation CLI still requires a native model.
+
+## Native JSON models
+
 - Firstly, There needs to be a json file that defines a model, that is it describes the components of an interactive map.  It contains the filenames of the various components of a model, as well as other important information such as the hotspot dictionary.  An example we recommend using as reference is `models/UkraineMap/UkraineMap.json`.
 
 - Secondly, we require a printed map with text features along all four edges. An image of this map should be included, with its filename being specified in the element "template_image" of the model dictionary of the input json file.  We recommend using `models/UkraineMap/template.png` as an example to print out.

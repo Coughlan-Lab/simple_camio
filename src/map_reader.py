@@ -1,4 +1,4 @@
-"""Read the existing maker's loose-file exports without rewriting their JSON."""
+"""Load native JSON models and Web CamIO packages without altering the source."""
 
 import argparse
 from collections import Counter
@@ -316,6 +316,9 @@ def validate_images(model, strict=False):
 
 def read_map(filename, app_root=APP_ROOT):
     source = Path(filename).expanduser().resolve()
+    if source.suffix.casefold() == '.camio':
+        from src.web_camio import load
+        return load(source, app_root)
     document = json.loads(source.read_text(encoding='utf-8'))
     model = resolve_model(document, source, app_root=app_root)
     if model.get('modelType'):
@@ -332,9 +335,10 @@ def read_map(filename, app_root=APP_ROOT):
 
 def main():
     parser = argparse.ArgumentParser(description='Check an existing maker export without starting the camera')
-    parser.add_argument('--input1', required=True, help='Exported model JSON, not .camio-project.json')
+    parser.add_argument('--input1', required=True, help='Model JSON or Web CamIO .camio archive')
     parser.add_argument('--allow-missing-audio', action='store_true', help='Check before generating narration')
     args = parser.parse_args()
+    model = None
     try:
         model = read_map(args.input1)
         validate_images(model, strict=True)
@@ -361,6 +365,9 @@ def main():
     except (ValueError, OSError) as error:
         print(f'Map invalid: {error}')
         return 1
+    finally:
+        if hasattr(model, 'close'):
+            model.close()
 
 
 if __name__ == '__main__':

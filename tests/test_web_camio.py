@@ -289,3 +289,80 @@ def test_native_regression_no_cache_side_effects(tmp_path, monkeypatch):
         model = read_map(Path('models') / name / (stem + '.json'))
         assert model['hotspots'] and Path(model['filename']).is_file()
     assert not (tmp_path / 'cache').exists()
+
+
+@pytest.mark.parametrize('start', [0, 60, 61, 62, 63, 64, 125])
+def test_reject_undeclared_region_across_stripes(tmp_path, files, start):
+    mask = np.full((130, 60, 3), [30, 20, 10], np.uint8)
+    mask[:, 40:] = [5, 7, 9]
+    mask[start:start+5, :5] = 90
+    files['colorMap.png'] = png(mask)
+    files['template.png'] = png(mask)
+    with pytest.raises(ValueError, match='undeclared'):
+        read_map(package(tmp_path, files))
+
+
+def test_single_pixel_coverage_and_thin_outline(tmp_path, files):
+    mask = np.full((130, 60, 4), [30, 20, 10, 255], np.uint8)
+    mask[62:66, :, :3] = 90
+    mask[-1, -1, :3] = [5, 7, 9]
+    files['colorMap.png'] = png(mask)
+    files['template.png'] = png(mask)
+    model = read_map(package(tmp_path, files))
+    result = cv.imread(model['filename'])
+    assert np.all(result[62:66] == 255)
+    assert result[-1, -1].tolist() == [5, 7, 9]
+    model.close()
+
+
+def test_all_alpha_channel_combinations():
+    from src.web_camio import _white_background
+
+    gray, alpha = np.indices((256, 256), dtype=np.uint16)
+    image = np.dstack((gray, gray, gray, alpha)).astype(np.uint8)
+    _white_background(image)
+    expected = 255 - ((255 - gray) * alpha + 127) // 255
+    assert np.all(image[:, :, :3] == expected[:, :, None])
+    assert np.all(image[:, :, 3] == 255)
+
+
+def test_opaque_exact_images_avoid_reencoding(tmp_path, files, monkeypatch):
+    path = package(tmp_path, files)
+    monkeypatch.setattr(cv, 'imwrite', lambda *args: pytest.fail('unexpected PNG encode'))
+    model = read_map(path)
+    assert Path(model['filename']).read_bytes() == files['colorMap.png']
+    model.close()
+
+
+def test_profile_cache_states(tmp_path, files, monkeypatch, capsys):
+    from src.map_reader import main
+
+    path = package(tmp_path, files)
+    monkeypatch.setattr(sys, 'argv', ['reader', '--input1', str(path), '--profile', '--allow-missing-audio'])
+    assert main() == 0 and 'cache: temporary' in capsys.readouterr().out
+    monkeypatch.setenv('CAMIO_CACHE_DIR', str(tmp_path / 'profile'))
+    for status in ('built', 'hit'):
+        assert main() == 0
+        assert 'cache: ' + status in capsys.readouterr().out
+
+
+def test_preflight_decode_failure_even_when_missing_allowed(tmp_path, files, monkeypatch, capsys):
+    from src.audio import audio
+    from src.map_reader import main
+
+    doc = json.loads(files['data.json'])
+    doc['hotspots'][0]['sound'] = 'bad.mp3'
+    files['data.json'] = json.dumps(doc)
+    files['bad.mp3'] = b'broken'
+    path = package(tmp_path, files)
+    args = ['reader', '--input1', str(path), '--allow-missing-audio']
+    monkeypatch.setattr(sys, 'argv', args)
+    monkeypatch.setattr(audio, 'AUDIO_BACKEND', 'mock')
+    monkeypatch.setattr(audio, 'decode_sound', lambda path: None if 'zone-1' in path else object())
+    assert main() == 0
+    args.append('--check-audio')
+    assert main() == 1
+    assert 'Could not decode' in capsys.readouterr().out
+    monkeypatch.setattr(audio, 'AUDIO_BACKEND', None)
+    assert main() == 1
+    assert 'No audio backend' in capsys.readouterr().out

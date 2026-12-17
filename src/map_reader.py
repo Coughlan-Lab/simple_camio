@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 import unicodedata
 import math
+import time
 
 from src.tts import model_audio
 
@@ -335,14 +336,49 @@ def read_map(filename, app_root=APP_ROOT):
     return model
 
 
+def _check_audio(paths):
+    # Only probe devices on explicit request. Decode one file at a time so
+    # checking a large package does not retain an entire floor of recordings.
+    from src.audio import audio
+
+    if not audio.AUDIO_BACKEND:
+        return ['No audio backend available']
+    print(f'Audio backend: {audio.AUDIO_BACKEND}')
+    problems = []
+    for path in dict.fromkeys(paths):
+        if not model_audio.usable(path):
+            continue  # already reported or deliberately absent before synthesis
+        try:
+            if audio.decode_sound(path) is None:
+                problems.append(f'Could not decode {path}')
+        except Exception as error:
+            problems.append(f'Could not decode {path}: {error}')
+    return problems
+
+
+def _print_profile(model, elapsed):
+    import sys
+
+    print(f'Load: {elapsed * 1000:.1f} ms, cache: {getattr(model, "cache_status", "native")}')
+    if sys.platform.startswith('linux'):
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        print(f'Process peak through load: {peak / 1024:.1f} MiB')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Check an existing maker export without starting the camera')
     parser.add_argument('--input1', required=True, help='Model JSON, Web CamIO .camio or SIM bundle .zip')
     parser.add_argument('--allow-missing-audio', action='store_true', help='Check before generating narration')
+    parser.add_argument('--profile', action='store_true', help='Show load time, cache status and Linux peak RSS')
+    parser.add_argument('--check-audio', action='store_true', help='Decode existing clips without playback')
     args = parser.parse_args()
     model = None
     try:
+        start = time.perf_counter()
         model = read_map(args.input1)
+        if args.profile:
+            _print_profile(model, time.perf_counter() - start)
         validate_images(model, strict=True)
         problems = [f'Missing shared sound: {model[field]}' for field in SHARED_AUDIO
                     if model.get(field) and not model_audio.usable(model[field])]
@@ -356,6 +392,9 @@ def main():
                     problems.append(f'Missing narration: {path}')
             elif not model_audio.usable(path):
                 problems.append(f'Invalid narration: {path}')
+        if args.check_audio:
+            shared = [model[field] for field in SHARED_AUDIO if model.get(field)]
+            problems.extend(_check_audio(shared + paths))
         for problem in problems:
             print(problem)
         if problems:

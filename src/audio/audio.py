@@ -85,6 +85,17 @@ if AUDIO_BACKEND is None:
     logger.warning("=" * 60)
 
 
+def decode_sound(path):
+    """Decode a clip with the active backend without playing or synthesizing it."""
+    if USE_PYGLET:
+        import pyglet.media
+        return pyglet.media.load(path, streaming=False)
+    if USE_PYGAME:
+        import pygame
+        return pygame.mixer.Sound(path)
+    return None
+
+
 class AmbientSoundPlayer:
     """
     Player for looping ambient background sounds.
@@ -319,12 +330,7 @@ class ZoneAudioPlayer:
             return None
 
         try:
-            if USE_PYGLET:
-                import pyglet.media
-                return pyglet.media.load(path, streaming=False)
-            if USE_PYGAME:
-                import pygame
-                return pygame.mixer.Sound(path)
+            return decode_sound(path)
         except Exception as e:
             logger.error(f"Could not load {label}: {e}")
         return None

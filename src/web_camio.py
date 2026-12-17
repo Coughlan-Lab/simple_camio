@@ -11,9 +11,10 @@ from src.web_archive import read_files, sound_path
 class WebMap(dict):
     """Keep private image and runtime narration paths alive with the model."""
 
-    def __init__(self, model, workspace):
+    def __init__(self, model, workspace, *, cache_hit=False):
         super().__init__(model)
         self._workspace = workspace
+        self.cache_status = "temporary" if workspace else ("hit" if cache_hit else "built")
 
     def close(self):
         if self._workspace is not None:
@@ -25,52 +26,82 @@ def _normalize_mask(image, colors):
     import cv2 as cv
     import numpy as np
 
-    palette = np.array(sorted(colors), dtype=np.uint32)
-    unknown = np.zeros(image.shape[:2], dtype=np.uint8)
-    for start in range(0, len(image), 128):
-        stripe = image[start:start + 128]
+    # White is a sentinel above every valid zone. Track exact coverage while
+    # classifying pixels, avoiding another full PNG decode and sort.
+    palette = np.array(sorted(colors) + [0xffffff], dtype=np.uint32)
+    seen = np.zeros(len(palette), dtype=bool)
+    kernel = np.ones((5, 5), np.uint8)
+    tail = np.empty((0, image.shape[1]), np.uint8)
+    changed = False
+    for start in range(0, len(image), 64):
+        stripe = image[start:start + 64]
         rgb = stripe[:, :, 2].astype(np.uint32)
         rgb = (rgb << 8) | stripe[:, :, 1]
         rgb = (rgb << 8) | stripe[:, :, 0]
-        # Black outlines are not zones. Avoid guessing a nearby room by color.
-        other = ~np.isin(rgb, palette) & (rgb != 0xffffff)
-        unknown[start:start + len(stripe)] = other & (rgb != 0)
-        stripe[other] = 255
-    if cv.erode(unknown, np.ones((5, 5), np.uint8), borderValue=0).any():
-        raise ValueError('Mask contains a large undeclared color region')
+        indices = np.searchsorted(palette, rgb)
+        exact = palette[indices] == rgb
+        seen[indices[exact]] = True
+
+        # Carry four rows across stripes so a 5x5 invalid area cannot hide
+        # at a boundary. Black outlines do not count towards that area.
+        other = ~exact
+        unknown = np.vstack((tail, other & (rgb != 0)))
+        if cv.erode(unknown, kernel, borderValue=0).any():
+            raise ValueError('Mask contains a large undeclared color region')
+        tail = unknown[-4:].copy()
+        if other.any():
+            stripe[other] = 255
+            changed = True
+    if not seen[:-1].all():
+        raise ValueError('Some declared zones have no pixels in the mask')
+    return changed
 
 
 def _prepare_images(directory, colors):
     import cv2 as cv
 
+    shape = None
     for name in ('colorMap.png', 'template.png'):
         path = str(directory / name)
         try:
             image = cv.imread(path, cv.IMREAD_UNCHANGED)
             if image is None or image.dtype.name != 'uint8':
                 raise ValueError(f'Expected an 8-bit PNG: {name}')
-            if image.ndim == 2:
-                image = cv.cvtColor(image, cv.COLOR_GRAY2BGR)
-            if image.shape[2] == 4:
-                alpha = image[:, :, 3:4]
-                if name == 'colorMap.png' and alpha.min() != 255:
-                    raise ValueError('Expected an opaque PNG: colorMap.png')
-                # SIM renders its template onto a transparent canvas. Composite
-                # onto white paper in stripes to bound memory on the Pi.
-                if name == 'template.png':
-                    for start in range(0, len(image), 128):
-                        rgb = image[start:start + 128, :, :3]
-                        a = alpha[start:start + 128].astype('uint16')
-                        rgb[:] = 255 - ((255 - rgb) * a + 127) // 255
-                image = cv.cvtColor(image, cv.COLOR_BGRA2BGR)
-                del alpha
+            if shape is not None and image.shape[:2] != shape:
+                raise ValueError(f'Mask size {shape} differs from template size {image.shape[:2]}')
+            shape = image.shape[:2]
+            transparent = image.ndim == 3 and image.shape[2] == 4 and image[:, :, 3].min() != 255
             if name == 'colorMap.png':
-                _normalize_mask(image, colors)
-            if not cv.imwrite(path, image):
+                if transparent:
+                    raise ValueError('Expected an opaque PNG: colorMap.png')
+                if image.ndim == 2:
+                    image = cv.cvtColor(image, cv.COLOR_GRAY2BGR)
+                changed = _normalize_mask(image, colors)
+            else:
+                changed = transparent
+                if transparent:
+                    _white_background(image)
+            if changed and not cv.imwrite(path, image):
                 raise ValueError(f'Cannot prepare {name}')
             del image
         except cv.error as error:
             raise ValueError(f'Cannot prepare {name}') from error
+
+
+def _white_background(image):
+    """Composite transparent SIM templates onto white paper in place."""
+    import cv2 as cv
+
+    # Use contiguous channels for OpenCV's vectorized 8-bit arithmetic.
+    for start in range(0, len(image), 64):
+        stripe = image[start:start + 64]
+        *channels, alpha = cv.split(stripe)
+        for channel in channels:
+            cv.bitwise_not(channel, dst=channel)
+            cv.multiply(channel, alpha, dst=channel, scale=1 / 255)
+            cv.bitwise_not(channel, dst=channel)
+        alpha.fill(255)
+        cv.merge([*channels, alpha], dst=stripe)
 
 
 def _text(obj, key, default=''):
@@ -111,7 +142,7 @@ def _convert(document, fallback_name):
 
 
 def load(source, app_root):
-    from src.map_reader import _zone_colors, resolve_model, validate_images
+    from src.map_reader import _zone_colors, resolve_model
 
     def resolved(document, directory):
         return resolve_model(_convert(document, source.stem), directory / 'data.json',
@@ -123,7 +154,7 @@ def load(source, app_root):
         if cache:
             document = web_cache.cached(cache)
             if document:
-                return WebMap(resolved(document, cache), None)
+                return WebMap(resolved(document, cache), None, cache_hit=True)
         try:
             workspace = TemporaryDirectory(prefix='simple-camio-', dir=cache.parent if cache else None)
         except OSError:
@@ -134,7 +165,6 @@ def load(source, app_root):
             document = read_files(stream, directory, bundle)
             model = resolved(document, directory)
             _prepare_images(directory, _zone_colors(model))
-            validate_images(model, strict=True)
             if cache:
                 try:
                     web_cache.publish(directory, cache, document)

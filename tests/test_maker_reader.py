@@ -263,6 +263,13 @@ def test_bundled_cnap_map_loads_without_modification():
     assert path.read_bytes() == before
 
 
+def test_bundled_cnap_mask_matches_its_template():
+    # The app indexes the mask with template pixels, so a mask drawn for another
+    # photo silently announces the wrong zones.
+    path = Path(__file__).resolve().parents[1] / 'models/CnapMap/CnapFirstFloor.json'
+    validate_images(read_map(path), strict=True)
+
+
 @pytest.mark.parametrize('overview_exists', [False, True])
 def test_legacy_shared_source_uses_distinct_generated_overview(tmp_path, overview_exists):
     from src.tts import model_audio

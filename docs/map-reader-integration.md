@@ -36,8 +36,13 @@ temporary maps.
 Use `python -m src.map_reader --input1 models/SolarSystem/SolarSystem.json --allow-missing-audio`
 before generation and omit the flag after copying audio. The strict
 preflight checks exact RGB mask coverage and equal image dimensions.
-Older CnapMap assets have different widths. Heart and UkraineMap contain
-additional mask colors. The application keeps these legacy maps loadable.
+Heart and UkraineMap contain additional mask colors. The application keeps
+these legacy maps loadable.
+
+CnapMap has two photo and mask pairs. The model uses `Black_Map(First).png`
+with `CnapColor(First).png`. For the older map on a sheet with lettering, set
+`template_image` to `Black_Map.png` and `filename` to `NewCnapColor.png`.
+Do not mix the pairs: the mask is read at template pixel coordinates.
 
 
 ## Web CamIO and SIM interoperability

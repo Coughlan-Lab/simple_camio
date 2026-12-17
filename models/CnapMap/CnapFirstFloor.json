@@ -1,7 +1,7 @@
 {
     "model":{
       "name":"Rivne City Center",
-      "filename":"models/CnapMap/NewCnapColor.png",
+      "filename":"models/CnapMap/CnapColor(First).png",
       "template_image":"models/CnapMap/Black_Map(First).png",
       "blipsound":"MP3/quick_blip.wav",
       "map_description":"models/CnapMap/Audio/tts/map_description.wav",
